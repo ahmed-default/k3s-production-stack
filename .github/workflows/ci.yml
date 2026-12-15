@@ -1,0 +1,154 @@
+# CI: a real k3s cluster inside the runner, the app deployed, the app asked a question
+#
+# Nothing here talks to a cloud or a permanent cluster. Every run builds a
+# throwaway k3s cluster with k3d (k3s running in a Docker container on the
+# GitHub Actions runner), deploys the manifests in k8s/, and then proves the
+# app actually answers by curling it. The cluster is deleted at the end of the
+# run.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# Least privilege: this workflow only reads the repository.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  manifests:
+    name: Lint the manifests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7.0.1
+
+      - name: Install kubeconform
+        run: |
+          curl -sSLo /tmp/kubeconform.tar.gz \
+            "https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz"
+          tar -xzf /tmp/kubeconform.tar.gz -C /tmp kubeconform
+          sudo install -m 0755 /tmp/kubeconform /usr/local/bin/kubeconform
+          kubeconform -v
+
+      # -strict fails on unknown fields, so a typo like "livenessProbes" is
+      # caught here instead of being silently ignored by the API server.
+      - name: Validate every manifest against the Kubernetes schema
+        run: |
+          kubeconform \
+            -strict \
+            -summary \
+            -ignore-missing-schemas \
+            -kubernetes-version 1.31.0 \
+            k8s/
+
+  cluster:
+    name: Deploy to k3s and check the app answers
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: manifests
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7.0.1
+
+      - name: Install k3d
+        run: |
+          curl -s https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | sudo bash
+          k3d version
+          kubectl version --client
+
+      # --port 8080:80@loadbalancer publishes the cluster's port 80 on the
+      # runner's port 8080, which is how the Traefik ingress becomes reachable
+      # from outside the cluster. Traefik itself is part of k3s, so there is no
+      # ingress controller to install.
+      - name: Create the k3s cluster
+        run: |
+          k3d cluster create k3s-ci \
+            --agents 1 \
+            --port 8080:80@loadbalancer \
+            --wait
+          kubectl cluster-info
+          kubectl get nodes -o wide
+
+      # The database goes first: the app connects to MongoDB once at startup,
+      # so a pod that starts before the database is listening stays not-ready.
+      - name: Apply the database and wait for it
+        run: |
+          kubectl apply -f k8s/00-namespace.yaml
+          kubectl apply -f k8s/10-mongo.yaml
+          kubectl -n solar-system rollout status deployment/mongo --timeout=180s
+
+      # rollout status only returns once the Deployment's pods are Ready, and
+      # the app is only Ready when /ready returns 200, which needs a live
+      # database connection. So a green step here means the probes are real.
+      - name: Apply the app and wait for the rollout
+        run: |
+          kubectl apply -f k8s/20-app.yaml -f k8s/30-service.yaml -f k8s/40-ingress.yaml
+          kubectl -n solar-system rollout status deployment/solar-system --timeout=180s
+          kubectl -n solar-system get pods -o wide
+          kubectl -n solar-system get service,ingress
+
+      # The point of the whole workflow: ask the running app a question and
+      # check the answer. Port-forward goes through the ClusterIP Service, so
+      # this also proves the Service selects the pod.
+      - name: Prove the app answers over a port-forward
+        run: |
+          kubectl -n solar-system port-forward service/solar-system 3000:80 >/tmp/port-forward.log 2>&1 &
+          PF_PID=$!
+          trap 'kill $PF_PID 2>/dev/null || true' EXIT
+
+          code=""
+          for attempt in $(seq 1 30); do
+            code=$(curl -s -o /tmp/live.json -w '%{http_code}' http://127.0.0.1:3000/live || true)
+            [ "$code" = "200" ] && break
+            sleep 2
+          done
+
+          echo "GET http://127.0.0.1:3000/live -> HTTP $code after $attempt attempt(s)"
+          echo "body: $(cat /tmp/live.json)"
+          test "$code" = "200"
+          grep -q '"status":"live"' /tmp/live.json
+
+          echo "--- readiness through the same port-forward ---"
+          curl -s -w '\nHTTP %{http_code}\n' http://127.0.0.1:3000/ready
+
+      # Same request, but this time through Traefik and the Ingress rule
+      # (host solar.local), which is the path a real user would take.
+      - name: Prove the Traefik ingress routes the request
+        run: |
+          code=""
+          for attempt in $(seq 1 20); do
+            code=$(curl -s -o /tmp/ingress.json -w '%{http_code}' \
+              -H 'Host: solar.local' http://127.0.0.1:8080/live || true)
+            [ "$code" = "200" ] && break
+            sleep 2
+          done
+
+          echo "GET http://127.0.0.1:8080/live (Host: solar.local) -> HTTP $code after $attempt attempt(s)"
+          echo "body: $(cat /tmp/ingress.json)"
+          test "$code" = "200"
+          grep -q '"status":"live"' /tmp/ingress.json
+
+      # When a step above fails, the job log should say why without a rerun.
+      - name: Dump cluster state on failure
+        if: failure()
+        run: |
+          kubectl get all -A || true
+          kubectl -n solar-system describe pods || true
+          kubectl -n solar-system logs -l app=solar-system --tail=100 || true
+          kubectl -n solar-system logs -l app=mongo --tail=50 || true
+          kubectl -n kube-system logs -l app.kubernetes.io/name=traefik --tail=50 || true
+
+      - name: Delete the cluster
+        if: always()
+        run: k3d cluster delete k3s-ci
