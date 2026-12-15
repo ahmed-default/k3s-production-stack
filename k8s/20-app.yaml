@@ -1,0 +1,69 @@
+# The Node.js app: image built and pushed to GHCR by the pipeline in
+# ahmed-default/NodeJS_App (tag: latest, public package).
+#
+# Probes follow what the app actually exposes:
+#   /live  - process is up. Never touches the database, so a database outage
+#            must not restart a healthy process. Drives the liveness probe.
+#   /ready - process is up AND mongoose has a live connection (503 otherwise).
+#            Drives the readiness probe, so traffic only reaches a pod that can
+#            actually serve requests.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: solar-system
+  namespace: solar-system
+  labels:
+    app: solar-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: solar-system
+  template:
+    metadata:
+      labels:
+        app: solar-system
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: app
+          image: ghcr.io/ahmed-default/nodejs_app:latest
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 3000
+          env:
+            - name: NODE_ENV
+              value: production
+            - name: PORT
+              value: "3000"
+            - name: MONGO_URI
+              value: mongodb://mongo.solar-system.svc.cluster.local:27017/solar
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          livenessProbe:
+            httpGet:
+              path: /live
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
