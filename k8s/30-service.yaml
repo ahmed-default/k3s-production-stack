@@ -1,0 +1,17 @@
+# ClusterIP only: nothing outside the cluster can reach the app directly.
+# The only way in is the Ingress in 40-ingress.yaml, through Traefik.
+apiVersion: v1
+kind: Service
+metadata:
+  name: solar-system
+  namespace: solar-system
+  labels:
+    app: solar-system
+spec:
+  type: ClusterIP
+  selector:
+    app: solar-system
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
