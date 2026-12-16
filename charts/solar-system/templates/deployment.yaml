@@ -1,0 +1,92 @@
+# The Node.js app. Probes follow what the app actually exposes:
+#   /live  - the process is up. It never touches the database, so a database
+#            outage must not restart a healthy process. Drives liveness.
+#   /ready - the process is up AND mongoose holds a live connection (503
+#            otherwise). Drives readiness, so traffic only reaches a pod that
+#            can actually answer.
+#
+# The init container exists because the app connects to MongoDB exactly once at
+# startup and does not retry: if it boots before the database is listening it
+# stays not-ready forever. Waiting here makes the pod start order real instead
+# of hoping the database wins the race.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "solar-system.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "solar-system.labels" . | nindent 4 }}
+    app.kubernetes.io/component: app
+spec:
+  replicas: {{ .Values.app.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "solar-system.app.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "solar-system.app.selectorLabels" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      initContainers:
+        - name: wait-for-mongo
+          image: "{{ .Values.mongo.image.repository }}:{{ .Values.mongo.image.tag }}"
+          imagePullPolicy: {{ .Values.mongo.image.pullPolicy }}
+          command:
+            - sh
+            - -c
+            - |
+              until mongo --quiet --host {{ include "solar-system.mongo.fullname" . }} --eval 'db.adminCommand("ping").ok' >/dev/null 2>&1; do
+                echo "waiting for {{ include "solar-system.mongo.fullname" . }}:27017"
+                sleep 2
+              done
+              echo "mongo is answering"
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+      containers:
+        - name: app
+          image: "{{ .Values.app.image.repository }}:{{ .Values.app.image.tag }}"
+          imagePullPolicy: {{ .Values.app.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.app.containerPort }}
+          env:
+            - name: NODE_ENV
+              value: {{ .Values.app.nodeEnv | quote }}
+            - name: PORT
+              value: {{ .Values.app.containerPort | quote }}
+            - name: MONGO_URI
+              value: {{ printf "mongodb://%s.%s.svc.cluster.local:27017/%s" (include "solar-system.mongo.fullname" .) .Release.Namespace .Values.mongo.database | quote }}
+          resources:
+            {{- toYaml .Values.app.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.app.probes.liveness.path }}
+              port: http
+            initialDelaySeconds: {{ .Values.app.probes.liveness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.app.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.app.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.app.probes.liveness.failureThreshold }}
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.app.probes.readiness.path }}
+              port: http
+            initialDelaySeconds: {{ .Values.app.probes.readiness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.app.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.app.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.app.probes.readiness.failureThreshold }}
