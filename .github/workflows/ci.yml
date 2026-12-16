@@ -1,10 +1,11 @@
-# CI: a real k3s cluster inside the runner, the app deployed, the app asked a question
+# CI: the chart, linted and rendered, then installed on a real k3s cluster
 #
-# Nothing here talks to a cloud or a permanent cluster. Every run builds a
-# throwaway k3s cluster with k3d (k3s running in a Docker container on the
-# GitHub Actions runner), deploys the manifests in k8s/, and then proves the
-# app actually answers by curling it. The cluster is deleted at the end of the
-# run.
+# Nothing here talks to a cloud or a permanent cluster. The first job checks the
+# chart without a cluster: helm lint on three value sets, then helm template for
+# dev and prod piped into kubeconform. The second job builds a throwaway k3s
+# cluster with k3d (k3s in a Docker container on the runner), installs the chart
+# with helm install, waits for both rollouts, and then asks the app a question
+# by curling it. The cluster is deleted at the end of the run.
 name: CI
 
 on:
@@ -22,9 +23,17 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CHART_DIR: charts/solar-system
+  RELEASE_NAME: solar-system
+  NAMESPACE: solar-system
+  # Pinned so a green run means the same tools every time.
+  HELM_VERSION: v3.16.3
+  KUBECONFORM_VERSION: v0.6.7
+
 jobs:
-  manifests:
-    name: Lint the manifests
+  chart:
+    name: Lint and render the chart
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -32,34 +41,60 @@ jobs:
       - name: Check out the repository
         uses: actions/checkout@v7.0.1
 
-      - name: Install kubeconform
+      - name: Install Helm and kubeconform
         run: |
+          curl -sSLo /tmp/helm.tar.gz "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          tar -xzf /tmp/helm.tar.gz -C /tmp --strip-components=1 linux-amd64/helm
+          sudo install -m 0755 /tmp/helm /usr/local/bin/helm
+          helm version --short
+
           curl -sSLo /tmp/kubeconform.tar.gz \
-            "https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz"
+            "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
           tar -xzf /tmp/kubeconform.tar.gz -C /tmp kubeconform
           sudo install -m 0755 /tmp/kubeconform /usr/local/bin/kubeconform
           kubeconform -v
 
-      # -strict fails on unknown fields, so a typo like "livenessProbes" is
-      # caught here instead of being silently ignored by the API server.
-      - name: Validate every manifest against the Kubernetes schema
+      # Lint all three value sets: the defaults, and the two environments. A
+      # broken values file is the most common way a chart breaks.
+      - name: helm lint
         run: |
-          kubeconform \
-            -strict \
-            -summary \
-            -ignore-missing-schemas \
-            -kubernetes-version 1.31.0 \
-            k8s/
+          helm lint "$CHART_DIR"
+          helm lint "$CHART_DIR" -f "$CHART_DIR/values-dev.yaml"
+          helm lint "$CHART_DIR" -f "$CHART_DIR/values-prod.yaml"
+
+      # helm template proves the templates render real Kubernetes objects for
+      # each environment; kubeconform -strict then rejects a field the API
+      # server would silently drop, so a typo like livenessProbes fails here.
+      - name: Render and validate the dev values
+        run: |
+          helm template "$RELEASE_NAME" "$CHART_DIR" \
+            --namespace "$NAMESPACE" \
+            -f "$CHART_DIR/values-dev.yaml" > /tmp/dev.yaml
+          kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version 1.31.0 /tmp/dev.yaml
+
+      - name: Render and validate the prod values
+        run: |
+          helm template "$RELEASE_NAME" "$CHART_DIR" \
+            --namespace "$NAMESPACE" \
+            -f "$CHART_DIR/values-prod.yaml" > /tmp/prod.yaml
+          kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version 1.31.0 /tmp/prod.yaml
 
   cluster:
-    name: Deploy to k3s and check the app answers
+    name: Install on k3s and check the app answers
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    needs: manifests
+    needs: chart
 
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7.0.1
+
+      - name: Install Helm
+        run: |
+          curl -sSLo /tmp/helm.tar.gz "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          tar -xzf /tmp/helm.tar.gz -C /tmp --strip-components=1 linux-amd64/helm
+          sudo install -m 0755 /tmp/helm /usr/local/bin/helm
+          helm version --short
 
       - name: Install k3d
         run: |
@@ -69,8 +104,7 @@ jobs:
 
       # --port 8080:80@loadbalancer publishes the cluster's port 80 on the
       # runner's port 8080, which is how the Traefik ingress becomes reachable
-      # from outside the cluster. Traefik itself is part of k3s, so there is no
-      # ingress controller to install.
+      # from outside the cluster. Traefik itself is part of k3s.
       - name: Create the k3s cluster
         run: |
           k3d cluster create k3s-ci \
@@ -80,30 +114,47 @@ jobs:
           kubectl cluster-info
           kubectl get nodes -o wide
 
-      # The database goes first: the app connects to MongoDB once at startup,
-      # so a pod that starts before the database is listening stays not-ready.
-      - name: Apply the database and wait for it
+      # --create-namespace makes the namespace outside the release, so the
+      # chart's own Namespace object is switched off here; otherwise Helm would
+      # refuse to adopt a namespace it did not create. This is the one place the
+      # install differs from `helm template | kubectl apply`.
+      - name: Install the chart with helm
         run: |
-          kubectl apply -f k8s/00-namespace.yaml
-          kubectl apply -f k8s/10-mongo.yaml
-          kubectl -n solar-system rollout status deployment/mongo --timeout=180s
+          helm install "$RELEASE_NAME" "$CHART_DIR" \
+            --namespace "$NAMESPACE" \
+            --create-namespace \
+            --set namespace.create=false \
+            -f "$CHART_DIR/values-dev.yaml"
+          helm list --namespace "$NAMESPACE"
+          helm status "$RELEASE_NAME" --namespace "$NAMESPACE" --show-desc
 
-      # rollout status only returns once the Deployment's pods are Ready, and
-      # the app is only Ready when /ready returns 200, which needs a live
-      # database connection. So a green step here means the probes are real.
-      - name: Apply the app and wait for the rollout
+      # rollout status only returns once a Deployment's pods are Ready, and the
+      # app is only Ready when /ready returns 200, which needs a live database
+      # connection. So a green step here means the probes are real.
+      - name: Wait for both rollouts
         run: |
-          kubectl apply -f k8s/20-app.yaml -f k8s/30-service.yaml -f k8s/40-ingress.yaml
-          kubectl -n solar-system rollout status deployment/solar-system --timeout=180s
-          kubectl -n solar-system get pods -o wide
-          kubectl -n solar-system get service,ingress
+          kubectl -n "$NAMESPACE" rollout status "deployment/${RELEASE_NAME}-mongo" --timeout=180s
+          kubectl -n "$NAMESPACE" rollout status "deployment/${RELEASE_NAME}" --timeout=180s
+          kubectl -n "$NAMESPACE" get pods -o wide
+          kubectl -n "$NAMESPACE" get service,ingress
+
+      # Proves the values file actually reached the cluster, instead of the
+      # defaults happening to look right.
+      - name: Check the dev values took effect
+        run: |
+          replicas=$(kubectl -n "$NAMESPACE" get deployment "$RELEASE_NAME" -o jsonpath='{.spec.replicas}')
+          host=$(kubectl -n "$NAMESPACE" get ingress "$RELEASE_NAME" -o jsonpath='{.spec.rules[0].host}')
+          echo "app replicas: $replicas"
+          echo "ingress host: $host"
+          test "$replicas" = "1"
+          test "$host" = "dev.solar.local"
 
       # The point of the whole workflow: ask the running app a question and
       # check the answer. Port-forward goes through the ClusterIP Service, so
       # this also proves the Service selects the pod.
       - name: Prove the app answers over a port-forward
         run: |
-          kubectl -n solar-system port-forward service/solar-system 3000:80 >/tmp/port-forward.log 2>&1 &
+          kubectl -n "$NAMESPACE" port-forward "service/$RELEASE_NAME" 3000:80 >/tmp/port-forward.log 2>&1 &
           PF_PID=$!
           trap 'kill $PF_PID 2>/dev/null || true' EXIT
 
@@ -120,21 +171,24 @@ jobs:
           grep -q '"status":"live"' /tmp/live.json
 
           echo "--- readiness through the same port-forward ---"
-          curl -s -w '\nHTTP %{http_code}\n' http://127.0.0.1:3000/ready
+          ready_code=$(curl -s -o /tmp/ready.json -w '%{http_code}' http://127.0.0.1:3000/ready)
+          echo "GET http://127.0.0.1:3000/ready -> HTTP $ready_code"
+          echo "body: $(cat /tmp/ready.json)"
+          test "$ready_code" = "200"
 
-      # Same request, but this time through Traefik and the Ingress rule
-      # (host solar.local), which is the path a real user would take.
+      # Same request, but this time through Traefik and the Ingress rule, which
+      # is the path a real user would take.
       - name: Prove the Traefik ingress routes the request
         run: |
           code=""
           for attempt in $(seq 1 20); do
             code=$(curl -s -o /tmp/ingress.json -w '%{http_code}' \
-              -H 'Host: solar.local' http://127.0.0.1:8080/live || true)
+              -H 'Host: dev.solar.local' http://127.0.0.1:8080/live || true)
             [ "$code" = "200" ] && break
             sleep 2
           done
 
-          echo "GET http://127.0.0.1:8080/live (Host: solar.local) -> HTTP $code after $attempt attempt(s)"
+          echo "GET http://127.0.0.1:8080/live (Host: dev.solar.local) -> HTTP $code after $attempt attempt(s)"
           echo "body: $(cat /tmp/ingress.json)"
           test "$code" = "200"
           grep -q '"status":"live"' /tmp/ingress.json
@@ -143,10 +197,11 @@ jobs:
       - name: Dump cluster state on failure
         if: failure()
         run: |
+          helm status "$RELEASE_NAME" --namespace "$NAMESPACE" || true
           kubectl get all -A || true
-          kubectl -n solar-system describe pods || true
-          kubectl -n solar-system logs -l app=solar-system --tail=100 || true
-          kubectl -n solar-system logs -l app=mongo --tail=50 || true
+          kubectl -n "$NAMESPACE" describe pods || true
+          kubectl -n "$NAMESPACE" logs -l app.kubernetes.io/component=app --tail=100 || true
+          kubectl -n "$NAMESPACE" logs -l app.kubernetes.io/component=mongo --tail=50 || true
           kubectl -n kube-system logs -l app.kubernetes.io/name=traefik --tail=50 || true
 
       - name: Delete the cluster
