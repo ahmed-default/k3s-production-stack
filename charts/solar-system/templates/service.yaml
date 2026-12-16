@@ -1,0 +1,18 @@
+# ClusterIP only: nothing outside the cluster reaches the app directly. The
+# only way in is the Ingress, through Traefik.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "solar-system.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "solar-system.labels" . | nindent 4 }}
+    app.kubernetes.io/component: app
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "solar-system.app.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http
