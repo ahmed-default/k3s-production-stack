@@ -1,0 +1,12 @@
+{{- if .Values.namespace.create }}
+# The chart can own the namespace it deploys into. Turn this off with
+# --set namespace.create=false when you install with Helm's --create-namespace:
+# Helm created the namespace outside the release, and it refuses to adopt a
+# second copy of it.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ .Release.Namespace }}
+  labels:
+    {{- include "solar-system.labels" . | nindent 4 }}
+{{- end }}
