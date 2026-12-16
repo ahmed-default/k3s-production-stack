@@ -1,0 +1,11 @@
+apiVersion: v2
+name: solar-system
+description: >-
+  The Solar System Node.js app and the MongoDB it needs, packaged as a Helm
+  chart so one values file describes a whole environment.
+type: application
+# Chart version: bump when the templates change.
+version: 0.1.0
+# Version of the app this chart ships by default. The image tag is a value,
+# so this is documentation, not what gets deployed.
+appVersion: "latest"
