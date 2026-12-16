@@ -1,0 +1,91 @@
+# Default values for the solar-system chart.
+#
+# These are the development-safe defaults: one replica, small requests, and the
+# ingress host solar.local. values-dev.yaml and values-prod.yaml override them
+# for a specific environment:
+#
+#   helm install solar-system charts/solar-system -f charts/solar-system/values-dev.yaml
+#
+# Anything a manifest needs to name lives here, so no template has to be edited
+# to change what gets deployed.
+
+nameOverride: ""
+fullnameOverride: ""
+
+# The chart can create the namespace it deploys into. Leave it true when you
+# apply the render with kubectl (helm template ... | kubectl apply -f -). Set it
+# to false when you install with --create-namespace, because Helm created the
+# namespace outside the release and will not adopt a second copy of it.
+namespace:
+  create: true
+
+app:
+  replicaCount: 1
+
+  image:
+    repository: ghcr.io/ahmed-default/nodejs_app
+    # The image is built by the pipeline in ahmed-default/NodeJS_App.
+    tag: latest
+    pullPolicy: Always
+
+  nodeEnv: production
+  containerPort: 3000
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+  # Paths and timings, not just paths: a probe that fires too early restarts a
+  # process that was only slow to boot.
+  probes:
+    liveness:
+      path: /live
+      initialDelaySeconds: 10
+      periodSeconds: 10
+      timeoutSeconds: 2
+      failureThreshold: 3
+    readiness:
+      path: /ready
+      initialDelaySeconds: 5
+      periodSeconds: 5
+      timeoutSeconds: 2
+      failureThreshold: 3
+
+service:
+  # ClusterIP only. The Ingress is the way in.
+  type: ClusterIP
+  port: 80
+
+ingress:
+  enabled: true
+  # Traefik ships with k3s, and k3d keeps it.
+  className: traefik
+  host: solar.local
+  path: /
+  pathType: Prefix
+
+mongo:
+  image:
+    repository: mongo
+    # The app's mongoose 5.13 driver cannot talk to 5.0 or later.
+    tag: "4.4"
+    pullPolicy: IfNotPresent
+
+  database: solar
+
+  # emptyDir: the data dies with the pod. Development-grade on purpose, see the
+  # README. The size limit is what keeps one runaway pod from filling the node.
+  storage:
+    sizeLimit: 1Gi
+
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
