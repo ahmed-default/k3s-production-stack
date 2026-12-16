@@ -1,0 +1,28 @@
+# Production shape: more replicas, more headroom, the real hostname.
+#
+# Nothing in CI deploys this file: it is rendered and schema-validated, so a
+# broken production value fails the pull request instead of the cluster.
+
+app:
+  replicaCount: 3
+  resources:
+    requests:
+      cpu: 500m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+
+ingress:
+  host: solar.local
+
+mongo:
+  storage:
+    sizeLimit: 4Gi
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
