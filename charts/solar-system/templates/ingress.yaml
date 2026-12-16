@@ -1,0 +1,25 @@
+{{- if .Values.ingress.enabled }}
+# Traefik is the ingress controller k3s ships with and k3d keeps, so there is
+# no controller to install for this rule to route.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "solar-system.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "solar-system.labels" . | nindent 4 }}
+    app.kubernetes.io/component: app
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  rules:
+    - host: {{ .Values.ingress.host | quote }}
+      http:
+        paths:
+          - path: {{ .Values.ingress.path }}
+            pathType: {{ .Values.ingress.pathType }}
+            backend:
+              service:
+                name: {{ include "solar-system.fullname" . }}
+                port:
+                  name: http
+{{- end }}
