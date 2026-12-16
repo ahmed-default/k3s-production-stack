@@ -79,6 +79,34 @@ jobs:
             -f "$CHART_DIR/values-prod.yaml" > /tmp/prod.yaml
           kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version 1.31.0 /tmp/prod.yaml
 
+      # The same checks again, written to the run page so the evidence is
+      # readable without digging through the log. if: always() means the
+      # summary still shows up when a check above failed.
+      - name: Write the evidence to the job summary
+        if: always()
+        run: |
+          {
+            echo '## helm lint (default, dev, prod)'
+            echo
+            echo '```'
+            helm lint "$CHART_DIR"
+            helm lint "$CHART_DIR" -f "$CHART_DIR/values-dev.yaml"
+            helm lint "$CHART_DIR" -f "$CHART_DIR/values-prod.yaml"
+            echo '```'
+            for env in dev prod; do
+              echo
+              echo "## helm template + kubeconform ($env)"
+              echo
+              echo '```'
+              helm template "$RELEASE_NAME" "$CHART_DIR" \
+                --namespace "$NAMESPACE" \
+                -f "$CHART_DIR/values-$env.yaml" > "/tmp/$env.yaml"
+              kubeconform -strict -summary -ignore-missing-schemas \
+                -kubernetes-version 1.31.0 "/tmp/$env.yaml"
+              echo '```'
+            done
+          } >> "$GITHUB_STEP_SUMMARY" || true
+
   cluster:
     name: Install on k3s and check the app answers
     runs-on: ubuntu-latest
@@ -192,6 +220,42 @@ jobs:
           echo "body: $(cat /tmp/ingress.json)"
           test "$code" = "200"
           grep -q '"status":"live"' /tmp/ingress.json
+
+      # What the release actually looks like in the cluster, and what the app
+      # answered, written to the run page.
+      - name: Write the evidence to the job summary
+        if: always()
+        run: |
+          {
+            echo '## helm release'
+            echo
+            echo '```'
+            helm list --namespace "$NAMESPACE"
+            helm status "$RELEASE_NAME" --namespace "$NAMESPACE" --show-desc
+            echo
+            kubectl -n "$NAMESPACE" get deployment,pods,service,ingress -o wide
+            echo '```'
+            echo
+            echo '## GET /live and /ready through the ClusterIP Service'
+            echo
+            echo '```'
+            kubectl -n "$NAMESPACE" port-forward "service/$RELEASE_NAME" 3001:80 >/tmp/port-forward-2.log 2>&1 &
+            PF2_PID=$!
+            for attempt in $(seq 1 20); do
+              curl -s -o /dev/null http://127.0.0.1:3001/live && break
+              sleep 1
+            done
+            curl -s -w '\nHTTP %{http_code}\n' http://127.0.0.1:3001/live
+            curl -s -w '\nHTTP %{http_code}\n' http://127.0.0.1:3001/ready
+            kill $PF2_PID 2>/dev/null || true
+            echo '```'
+            echo
+            echo '## GET /live through Traefik with Host: dev.solar.local'
+            echo
+            echo '```'
+            curl -s -w '\nHTTP %{http_code}\n' -H 'Host: dev.solar.local' http://127.0.0.1:8080/live
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY" || true
 
       # When a step above fails, the job log should say why without a rerun.
       - name: Dump cluster state on failure
