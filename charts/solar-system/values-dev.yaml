@@ -1,0 +1,28 @@
+# Development / CI: the cheapest thing that is still honest.
+#
+# Small enough to fit on a laptop-sized k3s cluster, and a hostname of its own
+# so a dev install can never answer requests meant for production.
+
+app:
+  replicaCount: 1
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+ingress:
+  host: dev.solar.local
+
+mongo:
+  storage:
+    sizeLimit: 512Mi
+  resources:
+    requests:
+      cpu: 100m
+      memory: 192Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
