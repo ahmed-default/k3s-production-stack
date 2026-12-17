@@ -5,7 +5,7 @@ description: >-
   chart so one values file describes a whole environment.
 type: application
 # Chart version: bump when the templates change.
-version: 0.1.0
+version: 0.2.0
 # Version of the app this chart ships by default. The image tag is a value,
 # so this is documentation, not what gets deployed.
 appVersion: "latest"
