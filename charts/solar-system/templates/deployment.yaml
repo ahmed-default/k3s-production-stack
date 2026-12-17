@@ -28,6 +28,13 @@ spec:
         {{- include "solar-system.app.selectorLabels" . | nindent 8 }}
     spec:
       automountServiceAccountToken: false
+      # Termination is a two-step: the pod is taken out of the Service's
+      # endpoints first, and the process keeps answering for a few seconds after
+      # that. Without the preStop pause the process dies while the endpoint is
+      # still being removed, so a drain drops the requests in that window. The
+      # drain test in CI samples /live through the ingress while a node drains,
+      # which is what makes this visible.
+      terminationGracePeriodSeconds: 30
       initContainers:
         - name: wait-for-mongo
           image: "{{ .Values.mongo.image.repository }}:{{ .Values.mongo.image.tag }}"
@@ -74,6 +81,10 @@ spec:
             capabilities:
               drop:
                 - ALL
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "5"]
           livenessProbe:
             httpGet:
               path: {{ .Values.app.probes.liveness.path }}
