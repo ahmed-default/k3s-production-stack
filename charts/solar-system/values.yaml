@@ -89,3 +89,30 @@ mongo:
     limits:
       cpu: "1"
       memory: 1Gi
+
+# A PodDisruptionBudget limits how many app pods a VOLUNTARY disruption may take
+# at once: a node drain, a cluster upgrade, anything that goes through the
+# Eviction API. It has no effect on an involuntary failure such as a node
+# crashing, so it is not a crash guard and must not be described as one.
+pdb:
+  enabled: true
+  # How many app pods must stay Ready while something is being evicted. Keep it
+  # below app.replicaCount: equal to it means no eviction is ever allowed and a
+  # drain blocks until it times out.
+  minAvailable: 1
+
+# Default deny, then allow only the flows the stack actually uses. k3s ships a
+# network policy controller (kube-router), so these are enforced, not decorative.
+networkPolicy:
+  enabled: true
+  # The only source allowed to reach the app: the ingress controller, identified
+  # by namespace and pod labels. k3s ships Traefik in kube-system.
+  ingressController:
+    namespace: kube-system
+    podLabels:
+      app.kubernetes.io/name: traefik
+  # Where the cluster's DNS lives, for the one egress rule every pod needs.
+  dns:
+    namespace: kube-system
+    podLabels:
+      k8s-app: kube-dns
