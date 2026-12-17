@@ -1,0 +1,28 @@
+{{- if .Values.pdb.enabled }}
+# A PodDisruptionBudget for the app.
+#
+# It is enforced by the Eviction API, which is the door every VOLUNTARY
+# disruption goes through: kubectl drain, a node upgrade, anything that asks the
+# cluster to move a pod politely. While an eviction would take the app below
+# minAvailable Ready pods, the API refuses it.
+#
+# It is not a crash guard. A node that dies, a kernel OOM kill, or a container
+# that exits takes the pod away without asking anyone, and this object has no
+# say in that. What covers an involuntary failure is replicas on more than one
+# node, and even that only limits the damage.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "solar-system.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "solar-system.labels" . | nindent 4 }}
+    app.kubernetes.io/component: app
+spec:
+  # Must stay below app.replicaCount, or no eviction is ever allowed and a
+  # drain blocks until it times out.
+  minAvailable: {{ .Values.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "solar-system.app.selectorLabels" . | nindent 6 }}
+{{- end }}
