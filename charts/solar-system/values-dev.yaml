@@ -16,6 +16,13 @@ app:
 ingress:
   host: dev.solar.local
 
+# One replica plus minAvailable 1 means zero disruptions are allowed, so a drain
+# of the node this pod sits on blocks instead of moving it. That is the honest
+# dev shape, not an oversight: the drain test in CI installs three replicas
+# first, which is the only configuration where an eviction is permitted.
+pdb:
+  minAvailable: 1
+
 mongo:
   storage:
     sizeLimit: 512Mi
