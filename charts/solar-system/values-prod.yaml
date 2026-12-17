@@ -16,6 +16,11 @@ app:
 ingress:
   host: solar.local
 
+# Three replicas with two required means one pod may be evicted at a time and
+# the app keeps answering throughout a drain.
+pdb:
+  minAvailable: 2
+
 mongo:
   storage:
     sizeLimit: 4Gi
