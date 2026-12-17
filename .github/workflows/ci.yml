@@ -5,7 +5,10 @@
 # dev and prod piped into kubeconform. The second job builds a throwaway k3s
 # cluster with k3d (k3s in a Docker container on the runner), installs the chart
 # with helm install, waits for both rollouts, and then asks the app a question
-# by curling it. The cluster is deleted at the end of the run.
+# by curling it. After that it stops taking the manifests on trust: it drains a
+# node and watches the app keep answering, and it tries the database connection
+# from a pod that should not be allowed to make it. The cluster is deleted at the
+# end of the run.
 name: CI
 
 on:
@@ -27,6 +30,9 @@ env:
   CHART_DIR: charts/solar-system
   RELEASE_NAME: solar-system
   NAMESPACE: solar-system
+  # The image the network test's probe pod runs. It is the app image on purpose:
+  # it is already on the node, so the probe adds no pull, and it has node in it.
+  APP_IMAGE: ghcr.io/ahmed-default/nodejs_app:latest
   # Pinned so a green run means the same tools every time.
   HELM_VERSION: v3.16.3
   KUBECONFORM_VERSION: v0.6.7
@@ -71,6 +77,9 @@ jobs:
             --namespace "$NAMESPACE" \
             -f "$CHART_DIR/values-dev.yaml" > /tmp/dev.yaml
           kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version 1.31.0 /tmp/dev.yaml
+          # The disruption budget is a value, so check the two environments
+          # really differ instead of both rendering the chart default.
+          grep -n 'minAvailable' /tmp/dev.yaml
 
       - name: Render and validate the prod values
         run: |
@@ -78,6 +87,7 @@ jobs:
             --namespace "$NAMESPACE" \
             -f "$CHART_DIR/values-prod.yaml" > /tmp/prod.yaml
           kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version 1.31.0 /tmp/prod.yaml
+          grep -n 'minAvailable' /tmp/prod.yaml
 
       # The same checks again, written to the run page so the evidence is
       # readable without digging through the log. if: always() means the
@@ -133,10 +143,13 @@ jobs:
       # --port 8080:80@loadbalancer publishes the cluster's port 80 on the
       # runner's port 8080, which is how the Traefik ingress becomes reachable
       # from outside the cluster. Traefik itself is part of k3s.
+      #
+      # Two agents, not one: the drain test needs a node it can empty while the
+      # rest of the cluster still has somewhere to schedule the evicted pod.
       - name: Create the k3s cluster
         run: |
           k3d cluster create k3s-ci \
-            --agents 1 \
+            --agents 2 \
             --port 8080:80@loadbalancer \
             --wait
           kubectl cluster-info
@@ -221,6 +234,164 @@ jobs:
           test "$code" = "200"
           grep -q '"status":"live"' /tmp/ingress.json
 
+      # A policy is only worth writing if something is actually refused. This
+      # runs the same connection twice: once from the app, where the policy must
+      # allow it, and once from a pod in another namespace, where the database's
+      # policy must refuse it. The probe connects to the Service name, so the
+      # allowed case also exercises the DNS egress rule.
+      - name: Prove the NetworkPolicies deny mongo to everything but the app
+        run: |
+          echo '--- the policies in the namespace ---'
+          kubectl -n "$NAMESPACE" get networkpolicy
+          echo
+          kubectl -n "$NAMESPACE" get networkpolicy "${RELEASE_NAME}-default-deny-ingress" -o yaml \
+            | sed -n '/^spec:/,$p'
+
+          MONGO_HOST="${RELEASE_NAME}-mongo.${NAMESPACE}.svc.cluster.local"
+          PROBE_JS="const net=require('net');const s=net.connect({host:'${MONGO_HOST}',port:27017});s.setTimeout(5000);s.on('connect',()=>{console.log('CONNECTED');s.destroy();process.exit(0)});s.on('timeout',()=>{console.log('TIMEOUT after 5s');process.exit(2)});s.on('error',e=>{console.log('ERROR '+e.code);process.exit(1)});"
+
+          echo
+          echo '--- from the app, which the policy allows ---'
+          APP_POD=$(kubectl -n "$NAMESPACE" get pods -l app.kubernetes.io/component=app \
+            -o jsonpath='{.items[0].metadata.name}')
+          echo "app pod: $APP_POD"
+          set +e
+          allowed_out=$(kubectl -n "$NAMESPACE" exec "$APP_POD" -- node -e "$PROBE_JS" 2>&1)
+          allowed_rc=$?
+          set -e
+          echo "$allowed_out"
+          echo "exit code: $allowed_rc"
+          test "$allowed_rc" = "0"
+          echo "$allowed_out" | grep -q 'CONNECTED'
+
+          echo
+          echo '--- from a pod in the default namespace, which the policy denies ---'
+          kubectl -n default delete pod netpol-probe --ignore-not-found >/dev/null
+          kubectl -n default run netpol-probe \
+            --image="$APP_IMAGE" \
+            --image-pull-policy=IfNotPresent \
+            --restart=Never \
+            --command -- node -e "$PROBE_JS"
+          phase=""
+          for attempt in $(seq 1 45); do
+            phase=$(kubectl -n default get pod netpol-probe -o jsonpath='{.status.phase}' 2>/dev/null || true)
+            case "$phase" in Succeeded|Failed) break ;; esac
+            sleep 2
+          done
+          echo "probe pod phase: ${phase:-unknown}"
+          denied_out=$(kubectl -n default logs netpol-probe 2>&1 || true)
+          echo "$denied_out"
+          denied_rc=$(kubectl -n default get pod netpol-probe \
+            -o jsonpath='{.status.containerStatuses[0].state.terminated.exitCode}' 2>/dev/null || true)
+          echo "probe exit code: ${denied_rc:-none}"
+
+          if echo "$denied_out" | grep -q 'CONNECTED'; then
+            echo 'FAIL: the probe pod reached mongo, so the policy is not enforced'
+            exit 1
+          fi
+          test "${denied_rc:-0}" != "0"
+          echo 'result: the probe could not reach mongo, and the app still can'
+
+          kubectl -n default delete pod netpol-probe --ignore-not-found >/dev/null
+
+      # A drain asks the Eviction API for permission, so the PodDisruptionBudget
+      # decides whether it may proceed. With one replica and minAvailable 1 the
+      # answer is no and the drain would block until it timed out, so this
+      # installs three replicas first, through the chart value rather than by
+      # scaling the Deployment behind Helm's back.
+      - name: Prove the PodDisruptionBudget lets a node drain without an outage
+        run: |
+          helm upgrade "$RELEASE_NAME" "$CHART_DIR" \
+            --namespace "$NAMESPACE" \
+            --reuse-values \
+            --set app.replicaCount=3
+          kubectl -n "$NAMESPACE" rollout status "deployment/${RELEASE_NAME}" --timeout=180s
+
+          echo '--- the budget, as the cluster sees it ---'
+          kubectl -n "$NAMESPACE" get pdb -o wide
+          min_available=$(kubectl -n "$NAMESPACE" get pdb "$RELEASE_NAME" -o jsonpath='{.spec.minAvailable}')
+          allowed=$(kubectl -n "$NAMESPACE" get pdb "$RELEASE_NAME" -o jsonpath='{.status.disruptionsAllowed}')
+          echo "PDB minAvailable=$min_available disruptionsAllowed=$allowed"
+          test "$min_available" = "1"
+          test "$allowed" -ge 1
+
+          echo '--- where everything is running ---'
+          kubectl get nodes
+          kubectl -n "$NAMESPACE" get pods -o wide
+
+          # Drain a node that runs an app pod but neither mongo nor Traefik, so
+          # what is tested is the app's eviction, not the database or the ingress
+          # controller moving house.
+          mongo_node=$(kubectl -n "$NAMESPACE" get pods -l app.kubernetes.io/component=mongo \
+            -o jsonpath='{.items[0].spec.nodeName}')
+          traefik_nodes=$(kubectl -n kube-system get pods -l app.kubernetes.io/name=traefik \
+            -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}')
+          target=""
+          for node in $(kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}'); do
+            if [ "$node" = "$mongo_node" ]; then continue; fi
+            if echo "$traefik_nodes" | grep -qx "$node"; then continue; fi
+            app_pods=$(kubectl -n "$NAMESPACE" get pods -l app.kubernetes.io/component=app \
+              --field-selector "spec.nodeName=$node" --no-headers 2>/dev/null | wc -l)
+            if [ "$app_pods" -ge 1 ]; then target="$node"; break; fi
+          done
+          echo "mongo runs on: $mongo_node"
+          echo "traefik runs on: $(echo $traefik_nodes)"
+          echo "node being drained: ${target:-none}"
+          test -n "$target"
+
+          # Sample the app continuously while the drain runs: how many app pods
+          # are Ready, and what /live answers through Traefik, which is the path
+          # a user takes. A port-forward cannot be used here because it pins one
+          # pod for the life of the connection, so it would measure the pod being
+          # evicted rather than the app.
+          monitor=/tmp/drain-monitor.log
+          : > "$monitor"
+          (
+            while true; do
+              ts=$(date +%H:%M:%S)
+              code=$(curl -s -m 3 -o /dev/null -w '%{http_code}' \
+                -H 'Host: dev.solar.local' http://127.0.0.1:8080/live || echo ERR)
+              ready=$(kubectl -n "$NAMESPACE" get pods -l app.kubernetes.io/component=app \
+                --no-headers 2>/dev/null | grep -c ' 1/1 ' || true)
+              echo "$ts code=$code ready=$ready" >> "$monitor"
+              sleep 1
+            done
+          ) &
+          monitor_pid=$!
+          trap 'kill $monitor_pid 2>/dev/null || true' EXIT
+
+          kubectl cordon "$target"
+          kubectl drain "$target" \
+            --ignore-daemonsets \
+            --delete-emptydir-data \
+            --force \
+            --timeout=180s
+
+          kubectl -n "$NAMESPACE" rollout status "deployment/${RELEASE_NAME}" --timeout=180s
+          sleep 5
+          kill "$monitor_pid" 2>/dev/null || true
+
+          echo '--- what the monitor saw during and after the drain ---'
+          cat "$monitor"
+
+          samples=$(wc -l < "$monitor")
+          not_200=$(grep -vc 'code=200' "$monitor" || true)
+          min_ready=$(grep -o 'ready=[0-9]*' "$monitor" | cut -d= -f2 | sort -n | head -1)
+          on_drained=$(kubectl -n "$NAMESPACE" get pods -l app.kubernetes.io/component=app \
+            --field-selector "spec.nodeName=$target" --no-headers 2>/dev/null | wc -l)
+
+          echo
+          echo "samples taken: $samples"
+          echo "samples that were not HTTP 200: $not_200"
+          echo "fewest Ready app pods at any sample: $min_ready"
+          echo "app pods left on the drained node: $on_drained"
+          kubectl -n "$NAMESPACE" get pods -o wide
+
+          test "$samples" -ge 20
+          test "$not_200" = "0"
+          test "$min_ready" -ge 1
+          test "$on_drained" = "0"
+
       # What the release actually looks like in the cluster, and what the app
       # answered, written to the run page.
       - name: Write the evidence to the job summary
@@ -255,6 +426,19 @@ jobs:
             echo '```'
             curl -s -w '\nHTTP %{http_code}\n' -H 'Host: dev.solar.local' http://127.0.0.1:8080/live
             echo '```'
+            echo
+            echo '## PodDisruptionBudget and NetworkPolicies'
+            echo
+            echo '```'
+            kubectl -n "$NAMESPACE" get pdb -o wide || true
+            kubectl -n "$NAMESPACE" get networkpolicy || true
+            echo '```'
+            echo
+            echo '## Drain test: /live through Traefik and Ready app pods, sampled once a second'
+            echo
+            echo '```'
+            cat /tmp/drain-monitor.log 2>/dev/null || echo 'the drain step did not run'
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY" || true
 
       # When a step above fails, the job log should say why without a rerun.
@@ -262,8 +446,12 @@ jobs:
         if: failure()
         run: |
           helm status "$RELEASE_NAME" --namespace "$NAMESPACE" || true
+          kubectl get nodes || true
           kubectl get all -A || true
+          kubectl -n "$NAMESPACE" get pdb,networkpolicy -o wide || true
           kubectl -n "$NAMESPACE" describe pods || true
+          kubectl -n "$NAMESPACE" describe networkpolicy || true
+          cat /tmp/drain-monitor.log || true
           kubectl -n "$NAMESPACE" logs -l app.kubernetes.io/component=app --tail=100 || true
           kubectl -n "$NAMESPACE" logs -l app.kubernetes.io/component=mongo --tail=50 || true
           kubectl -n kube-system logs -l app.kubernetes.io/name=traefik --tail=50 || true
