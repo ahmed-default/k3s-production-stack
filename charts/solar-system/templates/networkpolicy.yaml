@@ -1,0 +1,150 @@
+{{- if .Values.networkPolicy.enabled }}
+# What may talk to what inside the namespace.
+#
+# The model is default deny, then one object per flow that is actually needed:
+#
+#   Traefik (kube-system)  ->  app:3000      the only way in from outside
+#   app                    ->  mongo:27017   the database connection
+#   any pod                ->  kube-dns:53   name resolution, mongo's included
+#
+# Everything else in both directions is dropped. The enforcement comes from the
+# cluster's network policy controller, which k3s ships (kube-router) and k3d
+# keeps, so a policy here is enforced on the real cluster and not just stored.
+#
+# A policy that selects a pod for a direction denies every connection in that
+# direction it does not explicitly allow, which is why the two denies are their
+# own objects with no rules in them.
+#
+# One thing this does NOT break: the kubelet's readiness and liveness probes.
+# Traffic from the node a pod runs on is exempt from NetworkPolicy, so the
+# probes keep working while everything else is denied.
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "solar-system.fullname" . }}-default-deny-ingress
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "solar-system.labels" . | nindent 4 }}
+spec:
+  # An empty selector means every pod in the namespace, including pods that do
+  # not exist yet. That is the point: a pod nobody wrote a rule for is denied.
+  podSelector: {}
+  policyTypes:
+    - Ingress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "solar-system.fullname" . }}-default-deny-egress
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "solar-system.labels" . | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+---
+# The app answers the ingress controller and nothing else. Both selectors in one
+# `from` entry are an AND: a pod in the kube-system namespace that also carries
+# the ingress controller's label.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "solar-system.fullname" . }}-allow-app-from-ingress
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "solar-system.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "solar-system.app.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.ingressController.namespace }}
+          podSelector:
+            matchLabels:
+              {{- toYaml .Values.networkPolicy.ingressController.podLabels | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.app.containerPort }}
+---
+# The database answers the app and nothing else: not another namespace, not
+# another pod in this one.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "solar-system.fullname" . }}-allow-mongo-from-app
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "solar-system.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "solar-system.mongo.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "solar-system.app.selectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 27017
+---
+# Name resolution. The app connects to the database by Service name, so without
+# this rule the connection would fail on DNS rather than on the policy that
+# matters, and the failure would be misleading.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "solar-system.fullname" . }}-allow-dns-egress
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "solar-system.labels" . | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.dns.namespace }}
+          podSelector:
+            matchLabels:
+              {{- toYaml .Values.networkPolicy.dns.podLabels | nindent 14 }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+# The app's one outbound dependency: the database.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "solar-system.fullname" . }}-allow-app-egress-mongo
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "solar-system.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "solar-system.app.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "solar-system.mongo.selectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 27017
+{{- end }}
