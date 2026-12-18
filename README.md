@@ -1,15 +1,16 @@
 # k3s-production-stack
 
 A Node.js app, its MongoDB, and the Kubernetes objects that run them, packaged
-as a Helm chart and deployed to a real k3s cluster that is created and destroyed
-inside a GitHub Actions run. This is the third rung of a DevOps ladder: the app
-image is built by the pipeline in
+as a Helm chart and delivered to a real k3s cluster by ArgoCD. The cluster is
+created and destroyed inside a GitHub Actions run. This is the third rung of a
+DevOps ladder: the app image is built by the pipeline in
 [ahmed-default/NodeJS_App](https://github.com/ahmed-default/NodeJS_App) and
 pulled from `ghcr.io/ahmed-default/nodejs_app`.
 
-The first version of this repo was plain YAML applied with `kubectl apply`.
-It is now one chart with two environments, and the manifests in `k8s/` are gone:
-git history holds them if you want to see the before picture.
+The first version of this repo was plain YAML applied with `kubectl apply`. It
+then became one chart with two environments, and the manifests in `k8s/` are
+gone: git history holds them if you want to see the before picture. The chart is
+now deployed by ArgoCD reading this repository, not by a CI step.
 
 ## The chart
 
@@ -51,23 +52,69 @@ the database objects are `solar-system-mongo`. Selector labels carry an
 `app.kubernetes.io/component` value, so the two Deployments can never select
 each other's pods.
 
-### The namespace belongs to whoever creates it
+ArgoCD sets the Helm release name explicitly (`helm.releaseName` in the
+Application) instead of letting it default, because every object name in the
+chart is derived from that value.
 
-`namespace.create` is `true` by default, which means the chart renders the
-Namespace object. That is what you want when you apply the render with
-`kubectl`. When you install with `helm install --create-namespace`, Helm creates
-the namespace outside the release and will refuse to adopt a second copy of it
-(`Namespace "solar-system" exists and cannot be imported into the current
-release`), so CI turns the chart's copy off with `--set namespace.create=false`.
+### The namespace belongs to the chart now
 
-### Why the app has an init container
+`namespace.create` is `true`, so the chart renders the Namespace object, and
+ArgoCD applies it like any other object: the namespace is described in Git with
+everything else. The Application also sets `CreateNamespace=true`, which creates
+the destination namespace before the first sync so there is somewhere to write
+before that object lands.
+
+The one place the chart's copy is still switched off is a manual
+`helm install --create-namespace`, where Helm creates the namespace outside the
+release and refuses to adopt a second copy of it (`Namespace "solar-system"
+exists and cannot be imported into the current release`). CI no longer uses that
+path; see below.
+
+## How a deploy happens: ArgoCD
+
+`argocd/` holds two objects and no manifests:
+
+```
+argocd/project.yaml       the AppProject: this repository, one namespace, one
+                          cluster-scoped kind (the Namespace the chart owns)
+argocd/application.yaml   the Application: repo, path, revision, values file,
+                          destination, and the sync policy
+```
+
+The Application points at this repository, path `charts/solar-system`, revision
+`main`, with `values-dev.yaml`. Its sync policy is `automated` with `prune` and
+`selfHeal`, so:
+
+- a commit to `main` is the deploy. ArgoCD notices the new revision, renders the
+  chart with Helm inside its own repo-server, and applies the result;
+- an object deleted from the cluster by hand is put back, because Git says it
+  should exist;
+- a value changed in the cluster by hand is reverted, because Git says something
+  else;
+- an object deleted from the chart is deleted from the cluster, because `prune`
+  is on.
+
+There is no `helm install` in the workflow and no Helm release in the cluster.
+ArgoCD uses Helm as a template renderer, not as a release manager, so `helm list
+--all-namespaces` is empty while the objects are labelled
+`app.kubernetes.io/instance: solar-system` by ArgoCD. CI prints both.
+
+The `AppProject` is not decoration. Every Application belongs to a project, and
+ArgoCD's built-in `default` project is the catch-all: any source repository, any
+destination, any kind. This one is the narrow version. It allows one repository,
+one destination namespace, every namespaced kind inside that namespace, and
+exactly one cluster-scoped kind: the `Namespace` the chart renders. A mistake in
+the chart cannot reach another namespace or another cluster, and the chart's
+cluster-scoped object is permitted explicitly rather than by inheritance.
+
+## Why the app has an init container
 
 The app opens its MongoDB connection once at startup and does not retry it. With
 `kubectl apply` the ordering was explicit: database first, wait, then the app.
-Helm submits both Deployments at once, so a `wait-for-mongo` init container does
-the waiting inside the pod: the app container does not start until the database
-answers `db.adminCommand("ping")`. The rollout then reflects the real dependency
-instead of a race that usually works.
+The chart submits both Deployments at once, so a `wait-for-mongo` init container
+does the waiting inside the pod: the app container does not start until the
+database answers `db.adminCommand("ping")`. The rollout then reflects the real
+dependency instead of a race that usually works.
 
 ## Surviving a drain, and what a budget cannot do
 
@@ -88,15 +135,20 @@ protection against your own maintenance, not against a node failing.
 
 The dev file is deliberately the awkward case: one replica with `minAvailable 1`
 leaves zero disruptions allowed, so a drain of that node blocks until it times
-out. CI's drain test installs three replicas first, which is the only
-configuration where an eviction is permitted.
+out. The drain proof was run on this repo with three replicas installed, which
+is the only configuration where an eviction is permitted. It is not part of the
+workflow any more: it needed a `helm upgrade --set app.replicaCount=3`, and
+replicas now come from Git only. Re-running it would mean a commit that changes
+`values-dev.yaml`, which belongs to a Git-managed environment, not to a CI job
+that must not write to Git.
 
 `terminationGracePeriodSeconds: 30` and the `preStop: sleep 5` on the app
 container belong to the same story. When a pod is evicted, its endpoint is
 removed from the Service and the process gets SIGTERM; without the pause the
 process exits before the removal has propagated and a request in that window
-gets a 502. The drain test samples `/live` once a second through Traefik, which
-is what makes that window visible if it comes back.
+gets a 502. The drain run sampled `/live` once a second through Traefik for 33
+samples: every one was HTTP 200, and there were never fewer than three Ready
+pods.
 
 ## What may talk to what
 
@@ -140,52 +192,74 @@ Every push to `main` runs two jobs.
 3. Does the same for the prod values. Nothing deploys prod; a broken production
    value fails the pull request instead of the cluster.
 
-**`Install on k3s and check the app answers`** does the real work:
+**`Deploy with ArgoCD and prove the loop`** is the one that deploys:
 
-1. Installs k3d and creates a k3s cluster (`k3d cluster create`, one server, two
-   agents) on the runner. This is genuine k3s in a Docker container, not a fake
-   or a dry run. Two agents because the drain test needs a node it can empty
-   while the rest of the cluster still has somewhere to schedule the evicted
-   pod.
-2. Runs `helm install` with the dev values, into a namespace created with
-   `--create-namespace`.
-3. Waits for `deployment/solar-system-mongo` and then `deployment/solar-system`
-   to roll out. `kubectl rollout status` only returns when the pods are Ready,
-   and the app pod is only Ready when `/ready` returns 200, which requires a
-   live MongoDB connection. A green step here means the readiness probe is
-   measuring something real.
-4. Asserts that the dev values actually reached the cluster: 1 replica and the
-   ingress host `dev.solar.local`, not the defaults happening to look right.
-5. Port-forwards the ClusterIP Service to the runner and curls `/live`
-   (HTTP 200, body `{"status":"live"}`) and `/ready` (HTTP 200). The
-   port-forward goes through the Service, so this also proves the Service
-   selects the pod.
+1. Creates a k3s cluster with k3d on the runner: one server, two agents. Real
+   k3s in a Docker container, not a fake or a dry run.
+2. Installs ArgoCD (pinned to v3.6.7) into the cluster with server-side apply,
+   waits for the CRDs to be established and for every ArgoCD Deployment to be
+   Available, then prints the ArgoCD image it got.
+3. Applies `argocd/project.yaml` and `argocd/application.yaml`. This is the last
+   time the job writes anything that is not ArgoCD's: there is no `helm install`
+   in the workflow, on purpose, because two deploy paths would make the rest of
+   the job meaningless.
+4. Waits for the Application to report `Synced` and `Healthy`, printing each
+   status transition, then prints the revision ArgoCD synced, the sync phase,
+   and the per-object status ArgoCD recorded for all thirteen objects.
+5. Port-forwards the ClusterIP Service and curls `/live` (HTTP 200, body
+   `{"status":"live"}`) and `/ready` (HTTP 200). A Synced Application that
+   deploys a broken app cannot pass this.
 6. Sends the same request through Traefik and the Ingress rule
-   (`Host: dev.solar.local`, published on the runner's port 8080) and asserts
-   200 again, so the ingress path is exercised, not just applied.
-7. Tries the same mongo connection twice, with the same node script: from inside
-   the app pod, where the policy must allow it, and from a pod in the `default`
-   namespace, where mongo's policy must refuse it. The refused attempt has to
-   exit non-zero and print anything but a connection, and the allowed one has to
-   connect. The probe connects to the Service name, so the allowed case also
-   exercises the DNS egress rule.
-8. Drains a node. It upgrades to 3 replicas through the chart value, checks the
-   budget reports `disruptionsAllowed >= 1`, picks a node that runs an app pod
-   but neither mongo nor Traefik, cordons it and runs `kubectl drain` (the
-   Eviction API, so the budget is what decides). While the drain runs, a loop
-   samples once a second: how many app pods are Ready, and what `/live` answers
-   through Traefik. It then asserts at least 20 samples, zero non-200 answers,
-   at least one Ready pod at every sample, and no app pod left on the drained
-   node.
-9. Dumps the release status, pods, policies, events and logs if any step
-   failed, and deletes the cluster.
+   (`Host: dev.solar.local`, published on the runner's port 8080), so the
+   ingress path is exercised, not just applied.
+7. Asserts the dev values reached the cluster (1 replica, ingress host
+   `dev.solar.local`), prints `helm list --all-namespaces` and fails if any
+   release exists, and prints the `app.kubernetes.io/instance` label of every
+   object to show ArgoCD owns them.
+8. Proves self-heal: records the Deployment's UID, deletes the Deployment with
+   kubectl, shows it is gone, waits for ArgoCD to recreate it (new UID), waits
+   for the rollout, prints the sync ArgoCD ran with
+   `initiatedBy: {"automated":true}`, and curls `/live` again for 200.
+9. Proves drift correction: scales the Deployment to 4 replicas by hand, shows
+   the cluster accepted the change, then waits for ArgoCD to put it back to the
+   1 replica Git says, and prints the sync that did it.
+10. Keeps the network test from the previous version: the same mongo connection
+    attempted from inside the app pod, where the policy must allow it, and from a
+    pod in the `default` namespace, where it must be refused. The policies are
+    now deployed by ArgoCD, so this also proves they are enforced after the
+    switch.
+11. Writes the Application status, the empty Helm release list, the objects, and
+    the `/live` and `/ready` answers to the run page, dumps ArgoCD and cluster
+    state if a step failed, and deletes the cluster.
+
+The job is skipped on pull requests. The Application tracks `main`, so a PR run
+would sync `main` and prove the wrong commit.
 
 ## What CI does not prove
 
 - Nothing is deployed to a permanent cluster, a cloud provider, or a real
   domain. The cluster exists only for the length of one job and is deleted at
   the end.
-- Only the dev values are installed. Prod is linted and rendered, never applied.
+- **The control plane is throwaway.** ArgoCD runs inside the same k3d cluster it
+  deploys into, and dies with the run. A real setup keeps ArgoCD in a long-lived
+  management cluster, watching one or many workload clusters, with SSO, RBAC,
+  audit, and an ApplicationSet per environment. What is proven here is the loop,
+  not the operations around it.
+- **The Application and the app are in the same repository.** A commit that
+  breaks the chart is also the commit ArgoCD syncs. There is no separate
+  environment repository, no pull request gate between "merged" and "deployed",
+  and no approval step. That is the main thing a real GitOps setup adds.
+- **Automated sync with self-heal means Git always wins**, including over an
+  emergency fix applied by hand during an incident. That is a policy choice, and
+  a production setup usually pairs it with a documented break-glass path.
+- The sync is proven for the dev values only. Prod is linted and rendered, never
+  applied, and there is no second Application or ApplicationSet for it.
+- ArgoCD state is read through the Kubernetes API (the Application's `.status`)
+  rather than the UI or the CLI. The UI is not exposed and no login is
+  configured, so nothing here proves the web interface works.
+- The drain proof for the PodDisruptionBudget and the grace period is not re-run
+  in this workflow (see above). It was proven on this repo before the switch to
+  ArgoCD, and its evidence stands for the objects, not for this pipeline.
 - There is no TLS. The ingress listens on plain HTTP; no certificate is
   requested or served.
 - No DNS. `dev.solar.local` resolves only because the check sends the `Host`
@@ -193,15 +267,10 @@ Every push to `main` runs two jobs.
 - No persistence. MongoDB uses an `emptyDir` with a size limit, so its data is
   lost with the pod, and there is no backup or restore path.
 - No high availability. The prod file asks for 3 app replicas but that shape has
-  never been scheduled anywhere. The cluster that runs has 3 replicas only for
-  the drain test, on one throwaway k3d cluster on one runner.
-- The drain test proves a planned drain of one node in that cluster. It says
-  nothing about an involuntary failure: a node dying, a kernel OOM kill or a pod
-  crash, none of which a PodDisruptionBudget governs.
+  never been scheduled anywhere.
 - The network test proves one allowed flow and one denied flow. It is not an
   exhaustive matrix, and it only proves enforcement on kube-router, the
-  controller k3s ships. A CNI that ignored NetworkPolicy would fail this test,
-  but a different CNI's behaviour is untested here.
+  controller k3s ships.
 - The database has no authentication and is not a replica set. It is there so
   the app's readiness probe can be honest, not as a production database.
 - No secrets management, no image signing or digest pinning, no resource
@@ -209,12 +278,16 @@ Every push to `main` runs two jobs.
 - The image tag is `latest`, so a run deploys whatever the other repo pushed
   last. Pinning a digest is a later step.
 
-The image is a public GHCR package, so the cluster pulls it anonymously. No pull
-secret and no `GITHUB_TOKEN` is needed for the pull.
+The image is a public GHCR package, so the cluster pulls it anonymously. The
+repository is public too, which is why ArgoCD can clone it with no credential.
+A private repository would need a repository secret, and that is the next
+project.
 
 ## Install it locally on k3s
 
-Prerequisites: Docker, `k3d`, `helm` and `kubectl`.
+Prerequisites: Docker, `k3d`, `helm`, `kubectl`, and `git`.
+
+The GitOps way, which is what this repository describes:
 
 ```bash
 # 1. A local k3s cluster with the ingress published on port 8080
@@ -223,60 +296,66 @@ k3d cluster create k3s-prod-sim \
   --port 8080:80@loadbalancer \
   --wait
 
-# 2. Install the chart. Helm creates the namespace, so the chart's own
-#    Namespace object is switched off for this path.
+# 2. ArgoCD itself
+kubectl create namespace argocd
+kubectl apply --server-side --force-conflicts -n argocd \
+  -f https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.7/manifests/install.yaml
+kubectl -n argocd wait --for=condition=Available --timeout=600s deployment --all
+
+# 3. The project and the Application. That is the whole deploy.
+kubectl apply -f argocd/project.yaml
+kubectl apply -f argocd/application.yaml
+
+# 4. Watch it sync, from the cluster's own record
+kubectl -n argocd get application solar-system \
+  -o jsonpath='{.status.sync.status} {.status.health.status}{"\n"}'
+kubectl -n solar-system get pods,service,ingress
+
+# 5. The UI, if you want it: admin password, then https://localhost:8080
+kubectl -n argocd get secret argocd-initial-admin-secret \
+  -o jsonpath='{.data.password}' | base64 -d; echo
+kubectl -n argocd port-forward svc/argocd-server 8080:443
+
+# 6. Ask the app a question, through the Service
+kubectl -n solar-system port-forward service/solar-system 3000:80 &
+curl -i http://127.0.0.1:3000/live     # 200 {"status":"live"}
+curl -i http://127.0.0.1:3000/ready    # 200 {"status":"ready"} while MongoDB is connected
+
+# 7. Break it on purpose, then watch ArgoCD fix it
+kubectl -n solar-system scale deployment/solar-system --replicas=4
+kubectl -n solar-system get deployment solar-system -o jsonpath='{.spec.replicas}{"\n"}'
+# a few seconds later: 1, because values-dev.yaml says 1
+
+kubectl -n solar-system delete deployment solar-system
+kubectl -n solar-system get deployment solar-system   # ArgoCD recreates it
+
+# 8. And through Traefik, the way a user would arrive
+echo "127.0.0.1 dev.solar.local" | sudo tee -a /etc/hosts
+curl -i http://127.0.0.1:8080/live -H 'Host: dev.solar.local'
+
+# 9. Tear it down
+kubectl delete -f argocd/application.yaml
+k3d cluster delete k3s-prod-sim
+```
+
+The Helm way still works for a local experiment, with the caveat that it puts a
+release in the cluster that ArgoCD does not know about. Do not mix the two in
+one cluster:
+
+```bash
 helm install solar-system charts/solar-system \
   --namespace solar-system \
   --create-namespace \
   --set namespace.create=false \
   -f charts/solar-system/values-dev.yaml
 
-# 3. Watch it come up
-helm list --namespace solar-system
-kubectl -n solar-system get pods,service,ingress
-
-# 4. Ask the app a question, through the Service
-kubectl -n solar-system port-forward service/solar-system 3000:80 &
-curl -i http://127.0.0.1:3000/live     # 200 {"status":"live"}
-curl -i http://127.0.0.1:3000/ready    # 200 {"status":"ready"} while MongoDB is connected
-
-# 5. And through Traefik, the way a user would arrive
-echo "127.0.0.1 dev.solar.local" | sudo tee -a /etc/hosts
-curl -i http://127.0.0.1:8080/live -H 'Host: dev.solar.local'
-
-# 6. Change an environment by changing values, not templates
-helm upgrade solar-system charts/solar-system \
-  --namespace solar-system \
-  --set namespace.create=false \
-  -f charts/solar-system/values-prod.yaml
-
-# 7. Watch the budget decide what a drain may do. At the dev shape (1 replica,
-#    minAvailable 1) this drain blocks, because zero evictions are allowed.
-helm upgrade solar-system charts/solar-system \
-  --namespace solar-system --reuse-values --set app.replicaCount=3
-kubectl -n solar-system get pdb -o wide          # ALLOWED DISRUPTIONS 2
-kubectl drain k3d-k3s-prod-sim-agent-0 \
-  --ignore-daemonsets --delete-emptydir-data     # evicts one pod at a time
-kubectl -n solar-system get pods -o wide
-
-# 8. And check the policies by hand: this should time out, not connect.
-kubectl -n default run probe --rm -it --restart=Never \
-  --image=ghcr.io/ahmed-default/nodejs_app:latest --command -- \
-  node -e "require('net').connect({host:'solar-system-mongo.solar-system.svc.cluster.local',port:27017}).on('connect',()=>console.log('CONNECTED')).on('error',e=>console.log('ERROR '+e.code))"
-
-# 9. Tear it down
-helm uninstall solar-system --namespace solar-system
-k3d cluster delete k3s-prod-sim
-```
-
-The other way to apply the chart, without Helm owning the release, is to render
-it and pipe it into kubectl. That path keeps the chart's own Namespace object:
-
-```bash
+# Or render and apply without Helm owning a release:
 helm template solar-system charts/solar-system \
   --namespace solar-system \
   -f charts/solar-system/values-dev.yaml \
   | kubectl apply -f -
+
+helm uninstall solar-system --namespace solar-system
 ```
 
 `/live` deliberately does not touch the database: a database outage must not
