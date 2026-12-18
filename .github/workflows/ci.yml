@@ -307,11 +307,25 @@ jobs:
           test "$host" = "dev.solar.local"
 
           echo
-          echo '--- every Helm release in the cluster (there must be none) ---'
-          helm list --all-namespaces
-          releases=$(helm list --all-namespaces --short | wc -l)
-          echo "helm releases: $releases"
+          echo '--- Helm releases in the app namespace (there must be none) ---'
+          helm list --namespace "$NAMESPACE" --all
+          releases=$(helm list --namespace "$NAMESPACE" --all --short | wc -l)
+          echo "helm releases in $NAMESPACE: $releases"
           test "$releases" = "0"
+
+          # The namespace check, not the whole cluster: k3s installs Traefik with
+          # its own Helm controller, so kube-system always holds two releases
+          # (traefik and traefik-crd) that have nothing to do with this chart.
+          # Printed here so that is visible rather than surprising.
+          echo
+          echo '--- every Helm release in the cluster, for context ---'
+          helm list --all-namespaces
+          echo
+          echo '--- and no Helm release secret in the app namespace either ---'
+          kubectl -n "$NAMESPACE" get secret -l owner=helm
+          secrets=$(kubectl -n "$NAMESPACE" get secret -l owner=helm --no-headers 2>/dev/null | wc -l)
+          echo "helm release secrets in $NAMESPACE: $secrets"
+          test "$secrets" = "0"
 
           echo
           echo '--- who owns the objects: the ArgoCD instance label, not a Helm release ---'
