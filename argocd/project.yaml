@@ -1,0 +1,33 @@
+# The AppProject the Application runs in.
+#
+# Every Application belongs to a project, and the built-in `default` one is the
+# catch-all: any source repository, any destination, any kind. Two reasons not
+# to use it here. It grants this chart far more than it needs. And a chart that
+# renders a Namespace needs a project that explicitly permits cluster-scoped
+# kinds, which is the part that trips up a first sync on installations where
+# `default` has been tightened.
+#
+# So: one repository, one destination namespace, every namespaced kind inside
+# it, and exactly one cluster-scoped kind. A mistake in the chart cannot reach
+# another namespace or another cluster.
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: solar-system
+  namespace: argocd
+spec:
+  description: The solar-system stack, from this repository only, into its own namespace
+  sourceRepos:
+    - https://github.com/ahmed-default/k3s-production-stack.git
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: solar-system
+  # Namespaced objects: anything the chart renders, but only in the destination
+  # namespace above.
+  namespaceResourceWhitelist:
+    - group: '*'
+      kind: '*'
+  # Cluster-scoped objects: just the one the chart creates.
+  clusterResourceWhitelist:
+    - group: ''
+      kind: Namespace
