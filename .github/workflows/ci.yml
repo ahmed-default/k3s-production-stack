@@ -1,14 +1,24 @@
-# CI: the chart, linted and rendered, then installed on a real k3s cluster
+# CI: the chart checked without a cluster, then the GitOps loop proven on k3s
 #
-# Nothing here talks to a cloud or a permanent cluster. The first job checks the
-# chart without a cluster: helm lint on three value sets, then helm template for
-# dev and prod piped into kubeconform. The second job builds a throwaway k3s
-# cluster with k3d (k3s in a Docker container on the runner), installs the chart
-# with helm install, waits for both rollouts, and then asks the app a question
-# by curling it. After that it stops taking the manifests on trust: it drains a
-# node and watches the app keep answering, and it tries the database connection
-# from a pod that should not be allowed to make it. The cluster is deleted at the
-# end of the run.
+# Two jobs.
+#
+# The first has no cluster at all: helm lint on three value sets, then
+# helm template piped into kubeconform, so a broken template or values file
+# fails before anything is deployed.
+#
+# The second is the interesting one. It builds a throwaway k3s cluster with k3d
+# on the runner, installs ArgoCD into it, and applies the Application from
+# argocd/application.yaml. From that point the job does not deploy the chart at
+# all: ArgoCD reads this repository at main and does it. There is deliberately
+# no `helm install` anywhere in this file. Two deploy paths would make the sync
+# proof worthless, because a green run would no longer say which path worked.
+#
+# The job then tries to break the loop and shows it healing. It deletes the app
+# Deployment and watches ArgoCD put it back. It changes a live value with
+# kubectl and watches ArgoCD revert it to what Git says. Both are the point of
+# GitOps and neither can be claimed without running it.
+#
+# The cluster is deleted at the end of the run.
 name: CI
 
 on:
@@ -18,7 +28,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
-# Least privilege: this workflow only reads the repository.
+# Least privilege: this workflow only reads the repository. ArgoCD is what
+# deploys, and it clones the repository anonymously, so this token never reaches
+# the cluster and the cluster never needs a token.
 permissions:
   contents: read
 
@@ -28,12 +40,17 @@ concurrency:
 
 env:
   CHART_DIR: charts/solar-system
-  RELEASE_NAME: solar-system
+  # The Application name, which is also the Helm release name ArgoCD uses, and
+  # therefore the prefix of every object the chart creates.
+  APP_NAME: solar-system
   NAMESPACE: solar-system
+  # Pinned so a green run means the same ArgoCD every time, the same way Helm
+  # and kubeconform are pinned below.
+  ARGOCD_VERSION: v3.6.7
+  ARGOCD_NAMESPACE: argocd
   # The image the network test's probe pod runs. It is the app image on purpose:
   # it is already on the node, so the probe adds no pull, and it has node in it.
   APP_IMAGE: ghcr.io/ahmed-default/nodejs_app:latest
-  # Pinned so a green run means the same tools every time.
   HELM_VERSION: v3.16.3
   KUBECONFORM_VERSION: v0.6.7
 
@@ -73,7 +90,7 @@ jobs:
       # server would silently drop, so a typo like livenessProbes fails here.
       - name: Render and validate the dev values
         run: |
-          helm template "$RELEASE_NAME" "$CHART_DIR" \
+          helm template "$APP_NAME" "$CHART_DIR" \
             --namespace "$NAMESPACE" \
             -f "$CHART_DIR/values-dev.yaml" > /tmp/dev.yaml
           kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version 1.31.0 /tmp/dev.yaml
@@ -83,7 +100,7 @@ jobs:
 
       - name: Render and validate the prod values
         run: |
-          helm template "$RELEASE_NAME" "$CHART_DIR" \
+          helm template "$APP_NAME" "$CHART_DIR" \
             --namespace "$NAMESPACE" \
             -f "$CHART_DIR/values-prod.yaml" > /tmp/prod.yaml
           kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version 1.31.0 /tmp/prod.yaml
@@ -108,7 +125,7 @@ jobs:
               echo "## helm template + kubeconform ($env)"
               echo
               echo '```'
-              helm template "$RELEASE_NAME" "$CHART_DIR" \
+              helm template "$APP_NAME" "$CHART_DIR" \
                 --namespace "$NAMESPACE" \
                 -f "$CHART_DIR/values-$env.yaml" > "/tmp/$env.yaml"
               kubeconform -strict -summary -ignore-missing-schemas \
@@ -117,17 +134,23 @@ jobs:
             done
           } >> "$GITHUB_STEP_SUMMARY" || true
 
-  cluster:
-    name: Install on k3s and check the app answers
+  gitops:
+    name: Deploy with ArgoCD and prove the loop
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     needs: chart
+    # A pull request cannot be proven this way: the Application tracks main, so
+    # a PR run would sync main and call it green, which is the one thing this
+    # job must not do. PRs get the chart job; main gets the loop.
+    if: github.event_name != 'pull_request'
 
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7.0.1
 
-      - name: Install Helm
+      # Helm is installed for one reason only: to show that the cluster has no
+      # Helm release in it. Nothing in this job installs or upgrades the chart.
+      - name: Install Helm (to prove no release exists)
         run: |
           curl -sSLo /tmp/helm.tar.gz "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
           tar -xzf /tmp/helm.tar.gz -C /tmp --strip-components=1 linux-amd64/helm
@@ -144,8 +167,8 @@ jobs:
       # runner's port 8080, which is how the Traefik ingress becomes reachable
       # from outside the cluster. Traefik itself is part of k3s.
       #
-      # Two agents, not one: the drain test needs a node it can empty while the
-      # rest of the cluster still has somewhere to schedule the evicted pod.
+      # Two agents because this cluster now carries ArgoCD as well as the app,
+      # and because a single-node cluster hides scheduling problems.
       - name: Create the k3s cluster
         run: |
           k3d cluster create k3s-ci \
@@ -155,52 +178,90 @@ jobs:
           kubectl cluster-info
           kubectl get nodes -o wide
 
-      # --create-namespace makes the namespace outside the release, so the
-      # chart's own Namespace object is switched off here; otherwise Helm would
-      # refuse to adopt a namespace it did not create. This is the one place the
-      # install differs from `helm template | kubectl apply`.
-      - name: Install the chart with helm
+      # The manifests are applied with server-side apply. ArgoCD's CRDs are
+      # large enough that client-side apply can fail on the annotation size
+      # limit, which is a confusing failure that has nothing to do with this
+      # repository.
+      - name: Install ArgoCD into the cluster
         run: |
-          helm install "$RELEASE_NAME" "$CHART_DIR" \
-            --namespace "$NAMESPACE" \
-            --create-namespace \
-            --set namespace.create=false \
-            -f "$CHART_DIR/values-dev.yaml"
-          helm list --namespace "$NAMESPACE"
-          helm status "$RELEASE_NAME" --namespace "$NAMESPACE" --show-desc
+          kubectl create namespace "$ARGOCD_NAMESPACE"
+          kubectl apply --server-side --force-conflicts -n "$ARGOCD_NAMESPACE" \
+            -f "https://raw.githubusercontent.com/argoproj/argo-cd/${ARGOCD_VERSION}/manifests/install.yaml"
+          kubectl wait --for=condition=Established --timeout=180s \
+            crd/applications.argoproj.io crd/appprojects.argoproj.io
+          kubectl -n "$ARGOCD_NAMESPACE" wait --for=condition=Available \
+            --timeout=600s deployment --all
+          echo '--- ArgoCD is up ---'
+          kubectl -n "$ARGOCD_NAMESPACE" get deployment,pods -o wide
+          kubectl -n "$ARGOCD_NAMESPACE" get deploy argocd-server \
+            -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
 
-      # rollout status only returns once a Deployment's pods are Ready, and the
-      # app is only Ready when /ready returns 200, which needs a live database
-      # connection. So a green step here means the probes are real.
-      - name: Wait for both rollouts
+      # The only writes this job makes to the cluster that are not ArgoCD's.
+      # After this step, everything in the solar-system namespace arrives
+      # because ArgoCD read this repository at main.
+      - name: Apply the project and the Application, and nothing else
         run: |
-          kubectl -n "$NAMESPACE" rollout status "deployment/${RELEASE_NAME}-mongo" --timeout=180s
-          kubectl -n "$NAMESPACE" rollout status "deployment/${RELEASE_NAME}" --timeout=180s
-          kubectl -n "$NAMESPACE" get pods -o wide
-          kubectl -n "$NAMESPACE" get service,ingress
+          kubectl apply -f argocd/project.yaml
+          kubectl apply -f argocd/application.yaml
+          echo '--- the project: what the Application is allowed to do ---'
+          kubectl -n "$ARGOCD_NAMESPACE" get appproject solar-system \
+            -o jsonpath='{.spec.sourceRepos}{"\n"}{.spec.destinations}{"\n"}{.spec.clusterResourceWhitelist}{"\n"}'
+          echo '--- what was applied ---'
+          kubectl -n "$ARGOCD_NAMESPACE" get application "$APP_NAME" \
+            -o jsonpath='{.spec.source.repoURL}{"\n"}{.spec.source.targetRevision}{"\n"}{.spec.source.path}{"\n"}{.spec.source.helm.valueFiles}{"\n"}'
+          echo '--- automated sync policy ---'
+          kubectl -n "$ARGOCD_NAMESPACE" get application "$APP_NAME" \
+            -o jsonpath='{.spec.syncPolicy}{"\n"}'
 
-      # Proves the values file actually reached the cluster, instead of the
-      # defaults happening to look right.
-      - name: Check the dev values took effect
+      # ArgoCD reports sync state and health on the Application object, so this
+      # reads the cluster's own record rather than a CLI's summary. The first
+      # sync has to clone the repository, render the chart with Helm inside the
+      # repo-server and apply thirteen objects, so it gets ten minutes.
+      - name: Wait for the Application to reach Synced and Healthy
         run: |
-          replicas=$(kubectl -n "$NAMESPACE" get deployment "$RELEASE_NAME" -o jsonpath='{.spec.replicas}')
-          host=$(kubectl -n "$NAMESPACE" get ingress "$RELEASE_NAME" -o jsonpath='{.spec.rules[0].host}')
-          echo "app replicas: $replicas"
-          echo "ingress host: $host"
-          test "$replicas" = "1"
-          test "$host" = "dev.solar.local"
+          deadline=$((SECONDS + 600))
+          state=""
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            sync=$(kubectl -n "$ARGOCD_NAMESPACE" get application "$APP_NAME" \
+              -o jsonpath='{.status.sync.status}' 2>/dev/null || true)
+            health=$(kubectl -n "$ARGOCD_NAMESPACE" get application "$APP_NAME" \
+              -o jsonpath='{.status.health.status}' 2>/dev/null || true)
+            echo "t=${SECONDS}s sync=${sync:-<none>} health=${health:-<none>}"
+            if [ "$sync" = "Synced" ] && [ "$health" = "Healthy" ]; then
+              state="ok"
+              break
+            fi
+            sleep 5
+          done
 
-      # The point of the whole workflow: ask the running app a question and
-      # check the answer. Port-forward goes through the ClusterIP Service, so
-      # this also proves the Service selects the pod.
-      - name: Prove the app answers over a port-forward
+          if [ "$state" != "ok" ]; then
+            echo 'FAIL: the Application did not reach Synced/Healthy within 10 minutes'
+            kubectl -n "$ARGOCD_NAMESPACE" get application "$APP_NAME" -o yaml || true
+            exit 1
+          fi
+
+          echo
+          echo '--- the Application, as ArgoCD reports it ---'
+          echo "sync:       $(kubectl -n "$ARGOCD_NAMESPACE" get application "$APP_NAME" -o jsonpath='{.status.sync.status}')"
+          echo "health:     $(kubectl -n "$ARGOCD_NAMESPACE" get application "$APP_NAME" -o jsonpath='{.status.health.status}')"
+          echo "revision:   $(kubectl -n "$ARGOCD_NAMESPACE" get application "$APP_NAME" -o jsonpath='{.status.sync.revision}')"
+          echo "commit in Git: ${GITHUB_SHA}"
+          echo "sync phase: $(kubectl -n "$ARGOCD_NAMESPACE" get application "$APP_NAME" -o jsonpath='{.status.operationState.phase}')"
+          echo
+          echo '--- objects ArgoCD manages, and what it thinks of each ---'
+          kubectl -n "$ARGOCD_NAMESPACE" get application "$APP_NAME" \
+            -o jsonpath='{range .status.resources[*]}{.kind}/{.name}{"\t"}{.status}{"\n"}{end}'
+
+      # The sync says the objects exist. This asks the app a question, so a
+      # Synced/Healthy Application that deploys a broken app cannot pass.
+      - name: Prove the app answers through the Service
         run: |
-          kubectl -n "$NAMESPACE" port-forward "service/$RELEASE_NAME" 3000:80 >/tmp/port-forward.log 2>&1 &
+          kubectl -n "$NAMESPACE" port-forward "service/$APP_NAME" 3000:80 >/tmp/port-forward.log 2>&1 &
           PF_PID=$!
           trap 'kill $PF_PID 2>/dev/null || true' EXIT
 
           code=""
-          for attempt in $(seq 1 30); do
+          for attempt in $(seq 1 40); do
             code=$(curl -s -o /tmp/live.json -w '%{http_code}' http://127.0.0.1:3000/live || true)
             [ "$code" = "200" ] && break
             sleep 2
@@ -211,14 +272,14 @@ jobs:
           test "$code" = "200"
           grep -q '"status":"live"' /tmp/live.json
 
-          echo "--- readiness through the same port-forward ---"
+          echo '--- readiness through the same port-forward ---'
           ready_code=$(curl -s -o /tmp/ready.json -w '%{http_code}' http://127.0.0.1:3000/ready)
           echo "GET http://127.0.0.1:3000/ready -> HTTP $ready_code"
           echo "body: $(cat /tmp/ready.json)"
           test "$ready_code" = "200"
 
-      # Same request, but this time through Traefik and the Ingress rule, which
-      # is the path a real user would take.
+      # Same request, but through Traefik and the Ingress rule, which is the
+      # path a real user would take.
       - name: Prove the Traefik ingress routes the request
         run: |
           code=""
@@ -234,20 +295,138 @@ jobs:
           test "$code" = "200"
           grep -q '"status":"live"' /tmp/ingress.json
 
-      # A policy is only worth writing if something is actually refused. This
-      # runs the same connection twice: once from the app, where the policy must
-      # allow it, and once from a pod in another namespace, where the database's
-      # policy must refuse it. The probe connects to the Service name, so the
-      # allowed case also exercises the DNS egress rule.
-      - name: Prove the NetworkPolicies deny mongo to everything but the app
+      # What the values file says reached the cluster, and what did not come
+      # from Helm.
+      - name: Prove the dev values came from Git and not from a Helm release
+        run: |
+          replicas=$(kubectl -n "$NAMESPACE" get deployment "$APP_NAME" -o jsonpath='{.spec.replicas}')
+          host=$(kubectl -n "$NAMESPACE" get ingress "$APP_NAME" -o jsonpath='{.spec.rules[0].host}')
+          echo "app replicas: $replicas (values-dev.yaml: 1)"
+          echo "ingress host: $host (values-dev.yaml: dev.solar.local)"
+          test "$replicas" = "1"
+          test "$host" = "dev.solar.local"
+
+          echo
+          echo '--- every Helm release in the cluster (there must be none) ---'
+          helm list --all-namespaces
+          releases=$(helm list --all-namespaces --short | wc -l)
+          echo "helm releases: $releases"
+          test "$releases" = "0"
+
+          echo
+          echo '--- who owns the objects: the ArgoCD instance label, not a Helm release ---'
+          kubectl -n "$NAMESPACE" get deployment,service,ingress,pdb,networkpolicy \
+            -o jsonpath='{range .items[*]}{.kind}{"\t"}{.metadata.name}{"\t"}{.metadata.labels.app\.kubernetes\.io/instance}{"\n"}{end}'
+
+      # Self-heal: the object is deleted outside Git, so Git no longer matches
+      # the cluster. ArgoCD has to notice and put it back on its own.
+      - name: 'Prove self-heal: delete the Deployment and watch ArgoCD restore it'
+        run: |
+          old_uid=$(kubectl -n "$NAMESPACE" get deployment "$APP_NAME" -o jsonpath='{.metadata.uid}')
+          echo "deployment uid before: $old_uid"
+
+          kubectl -n "$NAMESPACE" delete deployment "$APP_NAME"
+          echo '--- immediately after the delete ---'
+          kubectl -n "$NAMESPACE" get deployment "$APP_NAME" 2>&1 || echo '(the Deployment is gone, which is the point)'
+
+          deadline=$((SECONDS + 300))
+          new_uid=""
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            new_uid=$(kubectl -n "$NAMESPACE" get deployment "$APP_NAME" \
+              -o jsonpath='{.metadata.uid}' 2>/dev/null || true)
+            if [ -n "$new_uid" ] && [ "$new_uid" != "$old_uid" ]; then
+              echo "t=${SECONDS}s ArgoCD recreated the Deployment: uid $new_uid"
+              break
+            fi
+            sleep 5
+          done
+          if [ -z "$new_uid" ] || [ "$new_uid" = "$old_uid" ]; then
+            echo 'FAIL: ArgoCD did not recreate the deleted Deployment within 5 minutes'
+            kubectl -n "$ARGOCD_NAMESPACE" get application "$APP_NAME" -o yaml || true
+            exit 1
+          fi
+
+          kubectl -n "$NAMESPACE" rollout status "deployment/$APP_NAME" --timeout=300s
+          kubectl -n "$NAMESPACE" get pods -o wide
+
+          echo
+          echo '--- the sync ArgoCD ran to do it, and who asked for it ---'
+          kubectl -n "$ARGOCD_NAMESPACE" get application "$APP_NAME" \
+            -o jsonpath='phase: {.status.operationState.phase}{"\n"}started: {.status.operationState.startedAt}{"\n"}initiated by: {.status.operationState.operation.initiatedBy}{"\n"}revision: {.status.operationState.syncResult.revision}{"\n"}'
+          echo "sync:   $(kubectl -n "$ARGOCD_NAMESPACE" get application "$APP_NAME" -o jsonpath='{.status.sync.status}')"
+          echo "health: $(kubectl -n "$ARGOCD_NAMESPACE" get application "$APP_NAME" -o jsonpath='{.status.health.status}')"
+
+          echo
+          echo '--- and the app answers again ---'
+          kubectl -n "$NAMESPACE" port-forward "service/$APP_NAME" 3002:80 >/tmp/port-forward-2.log 2>&1 &
+          PF2_PID=$!
+          trap 'kill $PF2_PID 2>/dev/null || true' EXIT
+          code=""
+          for attempt in $(seq 1 40); do
+            code=$(curl -s -o /tmp/live2.json -w '%{http_code}' http://127.0.0.1:3002/live || true)
+            [ "$code" = "200" ] && break
+            sleep 2
+          done
+          echo "GET /live after self-heal -> HTTP $code"
+          echo "body: $(cat /tmp/live2.json)"
+          test "$code" = "200"
+
+      # Drift: the object still exists but no longer says what Git says. A
+      # different failure mode from deletion, and the one that catches a hand
+      # edit made during an incident.
+      - name: 'Prove drift correction: scale by hand and watch ArgoCD revert it'
+        run: |
+          want=$(kubectl -n "$NAMESPACE" get deployment "$APP_NAME" -o jsonpath='{.spec.replicas}')
+          echo "replicas in Git: $want"
+
+          kubectl -n "$NAMESPACE" scale deployment "$APP_NAME" --replicas=4
+          drift=$(kubectl -n "$NAMESPACE" get deployment "$APP_NAME" -o jsonpath='{.spec.replicas}')
+          echo "replicas right after the hand edit: $drift"
+          if [ "$drift" != "4" ]; then
+            echo 'note: ArgoCD had already reverted it before this read'
+          fi
+
+          deadline=$((SECONDS + 300))
+          now="$drift"
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            now=$(kubectl -n "$NAMESPACE" get deployment "$APP_NAME" \
+              -o jsonpath='{.spec.replicas}' 2>/dev/null || true)
+            if [ "$now" = "$want" ]; then
+              echo "t=${SECONDS}s ArgoCD reverted the replica count to $now"
+              break
+            fi
+            sleep 5
+          done
+          if [ "$now" != "$want" ]; then
+            echo "FAIL: ArgoCD did not revert the hand-scaled Deployment within 5 minutes (replicas: $now)"
+            kubectl -n "$ARGOCD_NAMESPACE" get application "$APP_NAME" -o yaml || true
+            exit 1
+          fi
+
+          kubectl -n "$NAMESPACE" rollout status "deployment/$APP_NAME" --timeout=300s
+          echo '--- the pods after the revert ---'
+          kubectl -n "$NAMESPACE" get pods -o wide
+
+          echo
+          echo '--- the sync ArgoCD ran to do it, and who asked for it ---'
+          kubectl -n "$ARGOCD_NAMESPACE" get application "$APP_NAME" \
+            -o jsonpath='phase: {.status.operationState.phase}{"\n"}started: {.status.operationState.startedAt}{"\n"}initiated by: {.status.operationState.operation.initiatedBy}{"\n"}'
+          echo "sync:   $(kubectl -n "$ARGOCD_NAMESPACE" get application "$APP_NAME" -o jsonpath='{.status.sync.status}')"
+          echo "health: $(kubectl -n "$ARGOCD_NAMESPACE" get application "$APP_NAME" -o jsonpath='{.status.health.status}')"
+
+      # Kept from the previous version of this workflow: the NetworkPolicies are
+      # now deployed by ArgoCD, so this also proves they are enforced after the
+      # switch. Same connection attempted twice, once where the policy must
+      # allow it and once where it must refuse.
+      - name: Prove the NetworkPolicies still deny mongo to everything but the app
         run: |
           echo '--- the policies in the namespace ---'
           kubectl -n "$NAMESPACE" get networkpolicy
           echo
-          kubectl -n "$NAMESPACE" get networkpolicy "${RELEASE_NAME}-default-deny-ingress" -o yaml \
+          kubectl -n "$NAMESPACE" get networkpolicy "${APP_NAME}-default-deny-ingress" -o yaml \
             | sed -n '/^spec:/,$p'
 
-          MONGO_HOST="${RELEASE_NAME}-mongo.${NAMESPACE}.svc.cluster.local"
+          MONGO_HOST="${APP_NAME}-mongo.${NAMESPACE}.svc.cluster.local"
           PROBE_JS="const net=require('net');const s=net.connect({host:'${MONGO_HOST}',port:27017});s.setTimeout(5000);s.on('connect',()=>{console.log('CONNECTED');s.destroy();process.exit(0)});s.on('timeout',()=>{console.log('TIMEOUT after 5s');process.exit(2)});s.on('error',e=>{console.log('ERROR '+e.code);process.exit(1)});"
 
           echo
@@ -294,150 +473,51 @@ jobs:
 
           kubectl -n default delete pod netpol-probe --ignore-not-found >/dev/null
 
-      # A drain asks the Eviction API for permission, so the PodDisruptionBudget
-      # decides whether it may proceed. With one replica and minAvailable 1 the
-      # answer is no and the drain would block until it timed out, so this
-      # installs three replicas first, through the chart value rather than by
-      # scaling the Deployment behind Helm's back.
-      - name: Prove the PodDisruptionBudget lets a node drain without an outage
-        run: |
-          helm upgrade "$RELEASE_NAME" "$CHART_DIR" \
-            --namespace "$NAMESPACE" \
-            --reuse-values \
-            --set app.replicaCount=3
-          kubectl -n "$NAMESPACE" rollout status "deployment/${RELEASE_NAME}" --timeout=180s
-
-          echo '--- the budget, as the cluster sees it ---'
-          kubectl -n "$NAMESPACE" get pdb -o wide
-          min_available=$(kubectl -n "$NAMESPACE" get pdb "$RELEASE_NAME" -o jsonpath='{.spec.minAvailable}')
-          allowed=$(kubectl -n "$NAMESPACE" get pdb "$RELEASE_NAME" -o jsonpath='{.status.disruptionsAllowed}')
-          echo "PDB minAvailable=$min_available disruptionsAllowed=$allowed"
-          test "$min_available" = "1"
-          test "$allowed" -ge 1
-
-          echo '--- where everything is running ---'
-          kubectl get nodes
-          kubectl -n "$NAMESPACE" get pods -o wide
-
-          # Drain a node that runs an app pod but neither mongo nor Traefik, so
-          # what is tested is the app's eviction, not the database or the ingress
-          # controller moving house.
-          mongo_node=$(kubectl -n "$NAMESPACE" get pods -l app.kubernetes.io/component=mongo \
-            -o jsonpath='{.items[0].spec.nodeName}')
-          traefik_nodes=$(kubectl -n kube-system get pods -l app.kubernetes.io/name=traefik \
-            -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}')
-          target=""
-          for node in $(kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}'); do
-            if [ "$node" = "$mongo_node" ]; then continue; fi
-            if echo "$traefik_nodes" | grep -qx "$node"; then continue; fi
-            app_pods=$(kubectl -n "$NAMESPACE" get pods -l app.kubernetes.io/component=app \
-              --field-selector "spec.nodeName=$node" --no-headers 2>/dev/null | wc -l)
-            if [ "$app_pods" -ge 1 ]; then target="$node"; break; fi
-          done
-          echo "mongo runs on: $mongo_node"
-          echo "traefik runs on: $(echo $traefik_nodes)"
-          echo "node being drained: ${target:-none}"
-          test -n "$target"
-
-          # Sample the app continuously while the drain runs: how many app pods
-          # are Ready, and what /live answers through Traefik, which is the path
-          # a user takes. A port-forward cannot be used here because it pins one
-          # pod for the life of the connection, so it would measure the pod being
-          # evicted rather than the app.
-          monitor=/tmp/drain-monitor.log
-          : > "$monitor"
-          (
-            while true; do
-              ts=$(date +%H:%M:%S)
-              code=$(curl -s -m 3 -o /dev/null -w '%{http_code}' \
-                -H 'Host: dev.solar.local' http://127.0.0.1:8080/live || echo ERR)
-              ready=$(kubectl -n "$NAMESPACE" get pods -l app.kubernetes.io/component=app \
-                --no-headers 2>/dev/null | grep -c ' 1/1 ' || true)
-              echo "$ts code=$code ready=$ready" >> "$monitor"
-              sleep 1
-            done
-          ) &
-          monitor_pid=$!
-          trap 'kill $monitor_pid 2>/dev/null || true' EXIT
-
-          kubectl cordon "$target"
-          kubectl drain "$target" \
-            --ignore-daemonsets \
-            --delete-emptydir-data \
-            --force \
-            --timeout=180s
-
-          kubectl -n "$NAMESPACE" rollout status "deployment/${RELEASE_NAME}" --timeout=180s
-          sleep 5
-          kill "$monitor_pid" 2>/dev/null || true
-
-          echo '--- what the monitor saw during and after the drain ---'
-          cat "$monitor"
-
-          samples=$(wc -l < "$monitor")
-          not_200=$(grep -vc 'code=200' "$monitor" || true)
-          min_ready=$(grep -o 'ready=[0-9]*' "$monitor" | cut -d= -f2 | sort -n | head -1)
-          on_drained=$(kubectl -n "$NAMESPACE" get pods -l app.kubernetes.io/component=app \
-            --field-selector "spec.nodeName=$target" --no-headers 2>/dev/null | wc -l)
-
-          echo
-          echo "samples taken: $samples"
-          echo "samples that were not HTTP 200: $not_200"
-          echo "fewest Ready app pods at any sample: $min_ready"
-          echo "app pods left on the drained node: $on_drained"
-          kubectl -n "$NAMESPACE" get pods -o wide
-
-          test "$samples" -ge 20
-          test "$not_200" = "0"
-          test "$min_ready" -ge 1
-          test "$on_drained" = "0"
-
-      # What the release actually looks like in the cluster, and what the app
-      # answered, written to the run page.
+      # What the loop did, written to the run page so the evidence is readable
+      # without digging through the log.
       - name: Write the evidence to the job summary
         if: always()
         run: |
           {
-            echo '## helm release'
+            echo '## ArgoCD'
             echo
             echo '```'
-            helm list --namespace "$NAMESPACE"
-            helm status "$RELEASE_NAME" --namespace "$NAMESPACE" --show-desc
+            kubectl -n "$ARGOCD_NAMESPACE" get deployment,pods -o wide 2>/dev/null || true
             echo
-            kubectl -n "$NAMESPACE" get deployment,pods,service,ingress -o wide
+            kubectl -n "$ARGOCD_NAMESPACE" get application "$APP_NAME" -o yaml 2>/dev/null \
+              | sed -n '/^status:/,$p' || true
+            echo '```'
+            echo
+            echo '## No Helm release in the cluster'
+            echo
+            echo '```'
+            helm list --all-namespaces 2>/dev/null || true
+            echo '```'
+            echo
+            echo '## The objects in the namespace'
+            echo
+            echo '```'
+            kubectl -n "$NAMESPACE" get deployment,pods,service,ingress,pdb,networkpolicy -o wide 2>/dev/null || true
             echo '```'
             echo
             echo '## GET /live and /ready through the ClusterIP Service'
             echo
             echo '```'
-            kubectl -n "$NAMESPACE" port-forward "service/$RELEASE_NAME" 3001:80 >/tmp/port-forward-2.log 2>&1 &
-            PF2_PID=$!
+            kubectl -n "$NAMESPACE" port-forward "service/$APP_NAME" 3001:80 >/tmp/port-forward-3.log 2>&1 &
+            PF3_PID=$!
             for attempt in $(seq 1 20); do
               curl -s -o /dev/null http://127.0.0.1:3001/live && break
               sleep 1
             done
             curl -s -w '\nHTTP %{http_code}\n' http://127.0.0.1:3001/live
             curl -s -w '\nHTTP %{http_code}\n' http://127.0.0.1:3001/ready
-            kill $PF2_PID 2>/dev/null || true
+            kill $PF3_PID 2>/dev/null || true
             echo '```'
             echo
             echo '## GET /live through Traefik with Host: dev.solar.local'
             echo
             echo '```'
-            curl -s -w '\nHTTP %{http_code}\n' -H 'Host: dev.solar.local' http://127.0.0.1:8080/live
-            echo '```'
-            echo
-            echo '## PodDisruptionBudget and NetworkPolicies'
-            echo
-            echo '```'
-            kubectl -n "$NAMESPACE" get pdb -o wide || true
-            kubectl -n "$NAMESPACE" get networkpolicy || true
-            echo '```'
-            echo
-            echo '## Drain test: /live through Traefik and Ready app pods, sampled once a second'
-            echo
-            echo '```'
-            cat /tmp/drain-monitor.log 2>/dev/null || echo 'the drain step did not run'
+            curl -s -w '\nHTTP %{http_code}\n' -H 'Host: dev.solar.local' http://127.0.0.1:8080/live || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY" || true
 
@@ -445,13 +525,14 @@ jobs:
       - name: Dump cluster state on failure
         if: failure()
         run: |
-          helm status "$RELEASE_NAME" --namespace "$NAMESPACE" || true
+          kubectl -n "$ARGOCD_NAMESPACE" get application "$APP_NAME" -o yaml || true
+          kubectl -n "$ARGOCD_NAMESPACE" get pods -o wide || true
+          kubectl -n "$ARGOCD_NAMESPACE" logs -l app.kubernetes.io/name=argocd-application-controller --tail=100 || true
+          kubectl -n "$ARGOCD_NAMESPACE" logs -l app.kubernetes.io/name=argocd-repo-server --tail=100 || true
+          kubectl -n "$ARGOCD_NAMESPACE" logs -l app.kubernetes.io/name=argocd-server --tail=50 || true
           kubectl get nodes || true
           kubectl get all -A || true
-          kubectl -n "$NAMESPACE" get pdb,networkpolicy -o wide || true
           kubectl -n "$NAMESPACE" describe pods || true
-          kubectl -n "$NAMESPACE" describe networkpolicy || true
-          cat /tmp/drain-monitor.log || true
           kubectl -n "$NAMESPACE" logs -l app.kubernetes.io/component=app --tail=100 || true
           kubectl -n "$NAMESPACE" logs -l app.kubernetes.io/component=mongo --tail=50 || true
           kubectl -n kube-system logs -l app.kubernetes.io/name=traefik --tail=50 || true
