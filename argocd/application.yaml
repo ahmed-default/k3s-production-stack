@@ -1,0 +1,65 @@
+# The ArgoCD Application for this chart.
+#
+# This file is the deploy step. CI applies it once with kubectl and then stops
+# deploying anything: from that moment the cluster is a copy of what this
+# repository says at main, and ArgoCD is the only thing writing to it.
+#
+# Three fields carry the weight:
+#
+#   automated.selfHeal keeps the cluster matching Git when something else
+#   changes it. Deleting the app Deployment, or scaling it by hand, is drift,
+#   and ArgoCD puts it back. The CI job demonstrates both with kubectl.
+#
+#   helm.releaseName is set to the Application name on purpose. Every object in
+#   the chart is named from the Helm release name, so naming it here is what
+#   keeps the objects at solar-system and solar-system-mongo instead of
+#   inheriting whatever the Application happened to be called.
+#
+#   targetRevision: main is what makes this GitOps rather than a one-off push:
+#   a commit is the deploy, and there is no second path into the cluster.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: solar-system
+  namespace: argocd
+  # Delete the Application and ArgoCD takes the workloads with it instead of
+  # leaving orphaned objects behind. The cluster in CI is thrown away anyway,
+  # but a real control plane should not leak.
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  # A project of its own, not the permissive built-in default: see
+  # project.yaml. The chart creates a Namespace, which is cluster-scoped, so the
+  # project has to say so explicitly instead of inheriting a catch-all.
+  project: solar-system
+  source:
+    repoURL: https://github.com/ahmed-default/k3s-production-stack.git
+    targetRevision: main
+    path: charts/solar-system
+    helm:
+      releaseName: solar-system
+      # One values file for the whole environment. Prod is never synced from
+      # here; it is rendered and validated in CI only.
+      valueFiles:
+        - values-dev.yaml
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: solar-system
+  syncPolicy:
+    automated:
+      # prune: an object removed from the chart leaves the cluster too, so Git
+      # is not just the source of what exists, but of what stops existing.
+      prune: true
+      selfHeal: true
+    syncOptions:
+      # The chart renders its own Namespace object, and this creates the
+      # destination namespace up front as well, so the first sync has somewhere
+      # to write before that object is applied.
+      - CreateNamespace=true
+    retry:
+      limit: 5
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 2m
+  revisionHistoryLimit: 3
