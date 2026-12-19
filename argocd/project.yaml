@@ -7,9 +7,11 @@
 # kinds, which is the part that trips up a first sync on installations where
 # `default` has been tightened.
 #
-# So: one repository, one destination namespace, every namespaced kind inside
-# it, and exactly one cluster-scoped kind. A mistake in the chart cannot reach
-# another namespace or another cluster.
+# So: one repository, the two namespaces this repository owns, every namespaced
+# kind inside them, and exactly one cluster-scoped kind. A mistake in the chart
+# cannot reach another namespace or another cluster. The second namespace is the
+# drain test's (argocd/application-ci.yaml); it is listed here rather than
+# inheriting a wildcard, so a third namespace has to be a deliberate edit.
 apiVersion: argoproj.io/v1alpha1
 kind: AppProject
 metadata:
@@ -22,6 +24,10 @@ spec:
   destinations:
     - server: https://kubernetes.default.svc
       namespace: solar-system
+    # The drain test's Application. Same repository and same kinds, a namespace
+    # of its own so a drain there cannot touch the dev stack.
+    - server: https://kubernetes.default.svc
+      namespace: solar-system-ci
   # Namespaced objects: anything the chart renders, but only in the destination
   # namespace above.
   namespaceResourceWhitelist:
