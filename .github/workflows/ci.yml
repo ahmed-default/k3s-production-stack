@@ -295,9 +295,11 @@ jobs:
             # Secret is there before the first sync.
             kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f -
 
-            # 24 random bytes: base64, then stripped to the alphanumeric
-            # characters that a URI and a shell quoting rule both accept.
-            password="$(head -c 24 /dev/urandom | base64 | tr -d '/+=' | head -c 32)"
+            # 32 random bytes through base64, then only the alphanumeric
+            # characters a URI and a shell quoting rule both accept, trimmed to
+            # 32. Deleting characters from a fixed-length string does not leave
+            # a fixed length, which is why the trim comes after the filter.
+            password="$(head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 32)"
             test "${#password}" -eq 32
 
             kubectl create secret generic "$secret_name" \
