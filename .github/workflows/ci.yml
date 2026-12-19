@@ -611,8 +611,15 @@ jobs:
           set -e
           echo "$denied"
           echo "exit code: $denied_rc"
-          test "$denied_rc" != "0"
-          echo "$denied" | grep -qi 'requires authentication\|unauthorized'
+          # The assertion is the refusal itself, not the exit code: the mongo
+          # shell prints the error and still exits 0, so the exit code proves
+          # nothing here. A refusal with no database list in it is the proof.
+          if echo "$denied" | grep -qi 'requires authentication\|unauthorized'; then
+            echo 'mongo refused the unauthenticated command'
+          else
+            echo 'FAIL: mongo answered an unauthenticated command'
+            exit 1
+          fi
 
           echo
           echo '--- and accepts the password from the Secret ---'
