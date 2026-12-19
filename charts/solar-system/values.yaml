@@ -77,6 +77,17 @@ mongo:
 
   database: solar
 
+  # Authentication is on, and neither the username nor the password is in this
+  # file. The chart points at a Secret that must already exist in the namespace:
+  # in a real setup a SealedSecret committed to Git, in CI a SealedSecret the
+  # workflow seals against the running controller. Nothing here, and nothing in
+  # any values file, ever holds the password.
+  auth:
+    # Empty means <fullname>-mongo-auth, which is the name the workflow seals.
+    existingSecret: ""
+    usernameKey: username
+    passwordKey: password
+
   # emptyDir: the data dies with the pod. Development-grade on purpose, see the
   # README. The size limit is what keeps one runaway pod from filling the node.
   storage:
