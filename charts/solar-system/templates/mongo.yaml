@@ -1,8 +1,14 @@
 # The database the app's readiness probe depends on.
 #
-# This is a development-grade MongoDB on purpose: no authentication, no replica
+# This is a development-grade MongoDB on purpose: single instance, no replica
 # set, and the data volume is an emptyDir, so the data dies with the pod. A
 # production stack would use an operator or a managed service.
+#
+# Authentication is ON. The root user and password come from a Secret the chart
+# does not create ({{ include "solar-system.mongo.authSecretName" . }} by
+# default), because a password in a values file is a password in Git. In a real
+# setup that Secret is the product of a SealedSecret committed to the
+# repository; in CI the workflow seals a freshly generated one. See the README.
 #
 # mongo 4.4 is the newest server the app's mongoose 5.13 driver can talk to;
 # 5.0 and later refuse the connection.
@@ -32,6 +38,20 @@ spec:
           ports:
             - name: mongodb
               containerPort: 27017
+          env:
+            # Mongo creates this user on first start, in the admin database,
+            # because the data directory is empty every time. The app therefore
+            # authenticates against admin, which its URI says explicitly.
+            - name: MONGO_INITDB_ROOT_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "solar-system.mongo.authSecretName" . }}
+                  key: {{ .Values.mongo.auth.usernameKey }}
+            - name: MONGO_INITDB_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "solar-system.mongo.authSecretName" . }}
+                  key: {{ .Values.mongo.auth.passwordKey }}
           resources:
             {{- toYaml .Values.mongo.resources | nindent 12 }}
           readinessProbe:
