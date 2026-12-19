@@ -1,0 +1,47 @@
+# The second Application: the same chart, the CI values, its own namespace.
+#
+# It exists so the drain test can run against a state Git declares. The day-3
+# version of that test scaled a Helm release from inside the job, which stopped
+# being possible once replicas came from Git: CI must not be the thing that
+# decides how many pods exist. This Application is that decision, written down
+# in values-ci.yaml and applied by ArgoCD like any other change.
+#
+# Everything here is deliberately identical to argocd/application.yaml except
+# the three things that have to differ: the name, the values file and the
+# namespace. Same repository, same project, same sync policy.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: solar-system-ci
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: solar-system
+  source:
+    repoURL: https://github.com/ahmed-default/k3s-production-stack.git
+    targetRevision: main
+    path: charts/solar-system
+    helm:
+      # The release name decides every object name in the chart, so this one
+      # gives solar-system-ci and solar-system-ci-mongo rather than colliding
+      # with the dev objects next door.
+      releaseName: solar-system-ci
+      valueFiles:
+        - values-ci.yaml
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: solar-system-ci
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+    retry:
+      limit: 5
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 2m
+  revisionHistoryLimit: 3
