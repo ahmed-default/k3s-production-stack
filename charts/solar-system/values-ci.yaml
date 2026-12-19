@@ -1,0 +1,37 @@
+# CI: the one shape in this repository that runs three replicas for real.
+#
+# This is not an environment anybody deploys to. It exists because the drain
+# test has to run against a state Git declares. The earlier version of that test
+# ran `helm upgrade --set app.replicaCount=3`, so CI wrote cluster state that
+# nothing in Git described, and when replicas moved into Git the test had to go.
+# Now a second ArgoCD Application (argocd/application-ci.yaml) deploys this file
+# into a namespace of its own, and the workflow only observes what ArgoCD built.
+
+app:
+  replicaCount: 3
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+ingress:
+  host: ci.solar.local
+
+# Three replicas with two required: exactly one eviction is allowed at a time,
+# which is what lets a drain move a pod instead of blocking until it times out.
+pdb:
+  minAvailable: 2
+
+mongo:
+  storage:
+    sizeLimit: 512Mi
+  resources:
+    requests:
+      cpu: 100m
+      memory: 192Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
