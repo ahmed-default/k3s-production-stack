@@ -18,6 +18,15 @@
 # kubectl and watches ArgoCD revert it to what Git says. Both are the point of
 # GitOps and neither can be claimed without running it.
 #
+# Two more things are proven the same way. A second Application deploys
+# values-ci.yaml into a namespace of its own: three replicas, declared in Git, and
+# the job drains the node holding one of those pods while sampling the app. That
+# is the PodDisruptionBudget test, run against state Git describes instead of
+# state CI wrote. And the database password is a SealedSecret: the job seals a
+# freshly generated one against the running controller, the controller decrypts
+# it, and the app starts on it. Nothing in this repository ever holds the
+# password.
+#
 # The cluster is deleted at the end of the run.
 name: CI
 
@@ -48,6 +57,11 @@ env:
   # and kubeconform are pinned below.
   ARGOCD_VERSION: v3.6.7
   ARGOCD_NAMESPACE: argocd
+  # The drain test's Application: the same chart, values-ci.yaml, a namespace of
+  # its own, so a drain there cannot touch the dev stack.
+  CI_APP_NAME: solar-system-ci
+  CI_NAMESPACE: solar-system-ci
+  SEALED_SECRETS_VERSION: v0.41.2
   # The image the network test's probe pod runs. It is the app image on purpose:
   # it is already on the node, so the probe adds no pull, and it has node in it.
   APP_IMAGE: ghcr.io/ahmed-default/nodejs_app:latest
@@ -84,6 +98,7 @@ jobs:
           helm lint "$CHART_DIR"
           helm lint "$CHART_DIR" -f "$CHART_DIR/values-dev.yaml"
           helm lint "$CHART_DIR" -f "$CHART_DIR/values-prod.yaml"
+          helm lint "$CHART_DIR" -f "$CHART_DIR/values-ci.yaml"
 
       # helm template proves the templates render real Kubernetes objects for
       # each environment; kubeconform -strict then rejects a field the API
@@ -106,6 +121,40 @@ jobs:
           kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version 1.31.0 /tmp/prod.yaml
           grep -n 'minAvailable' /tmp/prod.yaml
 
+      # The values file the drain test's Application uses, rendered and
+      # validated like the environments. Three replicas and a budget of two are
+      # asserted here as well, so a green drain job cannot come from a values
+      # file that quietly stopped asking for three.
+      - name: Render and validate the CI values
+        run: |
+          helm template "$CI_APP_NAME" "$CHART_DIR" \
+            --namespace "$CI_NAMESPACE" \
+            -f "$CHART_DIR/values-ci.yaml" > /tmp/ci.yaml
+          kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version 1.31.0 /tmp/ci.yaml
+          grep -n 'minAvailable' /tmp/ci.yaml
+          grep -q 'replicas: 3' /tmp/ci.yaml
+
+      # A password in a rendered manifest is a password in Git. Every credential
+      # the chart renders has to be a reference to a Secret, and no literal
+      # password may appear in any render at all.
+      - name: Prove the password cannot come from values
+        run: |
+          for env in dev prod ci; do
+            helm template "$APP_NAME" "$CHART_DIR" --namespace "$NAMESPACE" \
+              -f "$CHART_DIR/values-$env.yaml" > "/tmp/render-$env.yaml"
+            for var in MONGO_PASSWORD MONGO_INITDB_ROOT_PASSWORD; do
+              if ! grep -A3 "name: $var" "/tmp/render-$env.yaml" | grep -q 'secretKeyRef'; then
+                echo "FAIL: $var in the $env render does not come from a Secret"
+                exit 1
+              fi
+            done
+            if grep -nE '^\s*(stringData|password):' "/tmp/render-$env.yaml"; then
+              echo "FAIL: a literal password appears in the $env render"
+              exit 1
+            fi
+            echo "$env: every credential is a secretKeyRef, and there is no literal password"
+          done
+
       # The same checks again, written to the run page so the evidence is
       # readable without digging through the log. if: always() means the
       # summary still shows up when a check above failed.
@@ -119,8 +168,9 @@ jobs:
             helm lint "$CHART_DIR"
             helm lint "$CHART_DIR" -f "$CHART_DIR/values-dev.yaml"
             helm lint "$CHART_DIR" -f "$CHART_DIR/values-prod.yaml"
+            helm lint "$CHART_DIR" -f "$CHART_DIR/values-ci.yaml"
             echo '```'
-            for env in dev prod; do
+            for env in dev prod ci; do
               echo
               echo "## helm template + kubeconform ($env)"
               echo
@@ -196,13 +246,96 @@ jobs:
           kubectl -n "$ARGOCD_NAMESPACE" get deploy argocd-server \
             -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
 
+      # Sealed secrets: the controller that turns a SealedSecret into a real
+      # Secret inside the cluster, and the CLI that encrypts one. Pinned like
+      # Helm, kubeconform and ArgoCD.
+      - name: Install sealed-secrets and kubeseal
+        run: |
+          kubectl apply -f "https://github.com/bitnami/sealed-secrets/releases/download/${SEALED_SECRETS_VERSION}/controller.yaml"
+          kubectl -n kube-system rollout status deployment/sealed-secrets-controller --timeout=180s
+          kubectl -n kube-system get pods -l name=sealed-secrets-controller -o wide
+
+          curl -sSLo /tmp/kubeseal.tar.gz \
+            "https://github.com/bitnami/sealed-secrets/releases/download/${SEALED_SECRETS_VERSION}/kubeseal-${SEALED_SECRETS_VERSION#v}-linux-amd64.tar.gz"
+          tar -xzf /tmp/kubeseal.tar.gz -C /tmp kubeseal
+          sudo install -m 0755 /tmp/kubeseal /usr/local/bin/kubeseal
+          kubeseal --version
+
+          # The controller generates its key pair on first start and the public
+          # half is what kubeseal encrypts against, so there is nothing to seal
+          # to until it has.
+          for attempt in $(seq 1 30); do
+            if kubeseal --fetch-cert \
+                 --controller-name sealed-secrets-controller \
+                 --controller-namespace kube-system > /tmp/sealing-cert.pem 2>/dev/null; then
+              break
+            fi
+            sleep 2
+          done
+          test -s /tmp/sealing-cert.pem
+          echo "sealing certificate: $(openssl x509 -in /tmp/sealing-cert.pem -noout -subject -fingerprint -sha256 | tr '\n' ' ')"
+          kubectl -n kube-system get secret \
+            -l sealedsecrets.bitnami.com/sealed-secrets-key -o name
+
+      # The password is generated here, sealed against the running controller's
+      # public key, and applied as a SealedSecret. It is never printed, never
+      # written anywhere that outlives this step, and never in Git. This is the
+      # compromise the ephemeral cluster forces: the controller's key is new
+      # every run, so the SealedSecret has to be produced in the run instead of
+      # being committed. The README says what a real setup does instead.
+      - name: Seal the Mongo password and apply the SealedSecrets
+        run: |
+          for ns in "$NAMESPACE" "$CI_NAMESPACE"; do
+            if [ "$ns" = "$NAMESPACE" ]; then release="$APP_NAME"; else release="$CI_APP_NAME"; fi
+            secret_name="${release}-mongo-auth"
+
+            # The namespace has to exist before anything can be created in it.
+            # ArgoCD creates it too (the chart renders it, and the Application
+            # sets CreateNamespace); the SealedSecret has to land first, so the
+            # Secret is there before the first sync.
+            kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f -
+
+            # 24 random bytes: base64, then stripped to the alphanumeric
+            # characters that a URI and a shell quoting rule both accept.
+            password="$(head -c 24 /dev/urandom | base64 | tr -d '/+=' | head -c 32)"
+            test "${#password}" -eq 32
+
+            kubectl create secret generic "$secret_name" \
+              --namespace "$ns" \
+              --from-literal=username=solar \
+              --from-literal="password=${password}" \
+              --dry-run=client -o yaml \
+              | kubeseal --cert /tmp/sealing-cert.pem --format yaml \
+                  --namespace "$ns" --name "$secret_name" \
+                  > "/tmp/sealed-${ns}.yaml"
+            unset password
+
+            kubectl apply -f "/tmp/sealed-${ns}.yaml"
+            echo "--- ${ns}: the SealedSecret, which is the object that would be committed ---"
+            sed -n '1,14p' "/tmp/sealed-${ns}.yaml"
+            echo
+          done
+
+          echo '--- the controller turned both SealedSecrets into Secrets ---'
+          for ns in "$NAMESPACE" "$CI_NAMESPACE"; do
+            if [ "$ns" = "$NAMESPACE" ]; then secret_name="${APP_NAME}-mongo-auth"; else secret_name="${CI_APP_NAME}-mongo-auth"; fi
+            for attempt in $(seq 1 30); do
+              if kubectl -n "$ns" get secret "$secret_name" >/dev/null 2>&1; then break; fi
+              sleep 2
+            done
+            keys=$(kubectl -n "$ns" get secret "$secret_name" -o jsonpath='{range $k,$v := .data}{$k} {end}')
+            owner=$(kubectl -n "$ns" get secret "$secret_name" -o jsonpath='{.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name}')
+            echo "${ns}/${secret_name}: keys [${keys}] owner ${owner}"
+          done
+
       # The only writes this job makes to the cluster that are not ArgoCD's.
-      # After this step, everything in the solar-system namespace arrives
-      # because ArgoCD read this repository at main.
-      - name: Apply the project and the Application, and nothing else
+      # After this step, everything in the two app namespaces arrives because
+      # ArgoCD read this repository at main.
+      - name: Apply the project and both Applications, and nothing else
         run: |
           kubectl apply -f argocd/project.yaml
           kubectl apply -f argocd/application.yaml
+          kubectl apply -f argocd/application-ci.yaml
           echo '--- the project: what the Application is allowed to do ---'
           kubectl -n "$ARGOCD_NAMESPACE" get appproject solar-system \
             -o jsonpath='{.spec.sourceRepos}{"\n"}{.spec.destinations}{"\n"}{.spec.clusterResourceWhitelist}{"\n"}'
@@ -212,33 +345,41 @@ jobs:
           echo '--- automated sync policy ---'
           kubectl -n "$ARGOCD_NAMESPACE" get application "$APP_NAME" \
             -o jsonpath='{.spec.syncPolicy}{"\n"}'
+          echo '--- the second Application: same chart, values-ci.yaml, own namespace ---'
+          kubectl -n "$ARGOCD_NAMESPACE" get application "$CI_APP_NAME" \
+            -o jsonpath='{.spec.source.path}{"\n"}{.spec.source.helm.valueFiles}{"\n"}{.spec.destination.namespace}{"\n"}{.spec.syncPolicy}{"\n"}'
 
       # ArgoCD reports sync state and health on the Application object, so this
       # reads the cluster's own record rather than a CLI's summary. The first
       # sync has to clone the repository, render the chart with Helm inside the
       # repo-server and apply thirteen objects, so it gets ten minutes.
-      - name: Wait for the Application to reach Synced and Healthy
+      - name: Wait for both Applications to reach Synced and Healthy
         run: |
-          deadline=$((SECONDS + 600))
-          state=""
-          while [ "$SECONDS" -lt "$deadline" ]; do
-            sync=$(kubectl -n "$ARGOCD_NAMESPACE" get application "$APP_NAME" \
-              -o jsonpath='{.status.sync.status}' 2>/dev/null || true)
-            health=$(kubectl -n "$ARGOCD_NAMESPACE" get application "$APP_NAME" \
-              -o jsonpath='{.status.health.status}' 2>/dev/null || true)
-            echo "t=${SECONDS}s sync=${sync:-<none>} health=${health:-<none>}"
-            if [ "$sync" = "Synced" ] && [ "$health" = "Healthy" ]; then
-              state="ok"
-              break
-            fi
-            sleep 5
-          done
+          for app in "$APP_NAME" "$CI_APP_NAME"; do
+            echo "--- $app ---"
+            deadline=$((SECONDS + 600))
+            state=""
+            while [ "$SECONDS" -lt "$deadline" ]; do
+              sync=$(kubectl -n "$ARGOCD_NAMESPACE" get application "$app" \
+                -o jsonpath='{.status.sync.status}' 2>/dev/null || true)
+              health=$(kubectl -n "$ARGOCD_NAMESPACE" get application "$app" \
+                -o jsonpath='{.status.health.status}' 2>/dev/null || true)
+              echo "t=${SECONDS}s $app sync=${sync:-<none>} health=${health:-<none>}"
+              if [ "$sync" = "Synced" ] && [ "$health" = "Healthy" ]; then
+                state="ok"
+                break
+              fi
+              sleep 5
+            done
 
-          if [ "$state" != "ok" ]; then
-            echo 'FAIL: the Application did not reach Synced/Healthy within 10 minutes'
-            kubectl -n "$ARGOCD_NAMESPACE" get application "$APP_NAME" -o yaml || true
-            exit 1
-          fi
+            if [ "$state" != "ok" ]; then
+              echo "FAIL: $app did not reach Synced/Healthy within 10 minutes"
+              kubectl -n "$ARGOCD_NAMESPACE" get application "$app" -o yaml || true
+              exit 1
+            fi
+            echo "revision synced: $(kubectl -n "$ARGOCD_NAMESPACE" get application "$app" -o jsonpath='{.status.sync.revision}')"
+            echo
+          done
 
           echo
           echo '--- the Application, as ArgoCD reports it ---'
@@ -428,6 +569,182 @@ jobs:
           echo "sync:   $(kubectl -n "$ARGOCD_NAMESPACE" get application "$APP_NAME" -o jsonpath='{.status.sync.status}')"
           echo "health: $(kubectl -n "$ARGOCD_NAMESPACE" get application "$APP_NAME" -o jsonpath='{.status.health.status}')"
 
+      # The password the app is running on came out of a SealedSecret and exists
+      # nowhere else. Four separate claims, each with its own check: the manifest
+      # only references the Secret, the Secret was created by the controller from
+      # the SealedSecret, Mongo refuses a connection with no credentials, and the
+      # app answers /ready, which is a database query.
+      - name: Prove the Mongo password comes from the SealedSecret and nowhere else
+        run: |
+          secret="${APP_NAME}-mongo-auth"
+
+          echo '--- every credential in the app Deployment is a Secret reference ---'
+          kubectl -n "$NAMESPACE" get deployment "$APP_NAME" \
+            -o jsonpath='{range .spec.template.spec.containers[0].env[*]}{.name}{" = "}{.value}{.valueFrom.secretKeyRef.name}{"/"}{.valueFrom.secretKeyRef.key}{"\n"}{end}'
+
+          echo
+          echo '--- the same for mongo ---'
+          kubectl -n "$NAMESPACE" get deployment "${APP_NAME}-mongo" \
+            -o jsonpath='{range .spec.template.spec.containers[0].env[*]}{.name}{" = "}{.valueFrom.secretKeyRef.name}{"/"}{.valueFrom.secretKeyRef.key}{"\n"}{end}'
+
+          echo
+          echo '--- the Secret the controller produced from the SealedSecret ---'
+          kubectl -n "$NAMESPACE" get secret "$secret" \
+            -o jsonpath='type: {.type}{"\n"}owner: {.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name}{"\n"}'
+          keys=$(kubectl -n "$NAMESPACE" get secret "$secret" -o jsonpath='{range $k,$v := .data}{$k} {end}')
+          echo "keys: $keys"
+
+          echo
+          echo '--- what the app process actually received (never the value) ---'
+          kubectl -n "$NAMESPACE" exec "deploy/$APP_NAME" -- node -e 'console.log("MONGO_USERNAME=" + process.env.MONGO_USERNAME, "| MONGO_PASSWORD length=" + (process.env.MONGO_PASSWORD || "").length, "| MONGO_URI=" + process.env.MONGO_URI)'
+
+          echo
+          echo '--- mongo refuses a connection that carries no credentials ---'
+          set +e
+          denied=$(kubectl -n "$NAMESPACE" exec "deploy/${APP_NAME}-mongo" -- \
+            mongo --quiet --eval 'db.adminCommand({listDatabases:1})' 2>&1)
+          denied_rc=$?
+          set -e
+          echo "$denied"
+          echo "exit code: $denied_rc"
+          test "$denied_rc" != "0"
+          echo "$denied" | grep -qi 'requires authentication\|unauthorized'
+
+          echo
+          echo '--- and accepts the password from the Secret ---'
+          password=$(kubectl -n "$NAMESPACE" get secret "$secret" -o jsonpath='{.data.password}' | base64 -d)
+          kubectl -n "$NAMESPACE" exec "deploy/${APP_NAME}-mongo" -- \
+            mongo --quiet -u solar -p "$password" --authenticationDatabase admin \
+            --eval 'db.adminCommand({listDatabases:1}).databases.map(function(d){return d.name}).join(",")'
+
+          echo
+          echo '--- the password is in no tracked file ---'
+          if git grep -qF -- "$password" . ; then
+            echo 'FAIL: the generated password appears in the repository'
+            exit 1
+          fi
+          echo 'not found in any tracked file'
+
+          echo
+          echo '--- /ready, which is 200 only while mongoose holds an authenticated connection ---'
+          kubectl -n "$NAMESPACE" port-forward "service/$APP_NAME" 3004:80 >/tmp/port-forward-4.log 2>&1 &
+          PF4_PID=$!
+          trap 'kill $PF4_PID 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 20); do
+            curl -s -o /dev/null http://127.0.0.1:3004/ready && break
+            sleep 1
+          done
+          curl -s -w '\nHTTP %{http_code}\n' http://127.0.0.1:3004/ready
+
+      # The drain test, and the reason argocd/application-ci.yaml exists. The
+      # three replicas come from values-ci.yaml through a second Application, so
+      # what gets drained is the state Git declares. Nothing here scales a
+      # Deployment or writes to Git: the job cordons, drains, and watches.
+      #
+      # The sample is taken through Traefik and the Ingress rather than through a
+      # port-forward, because kubectl port-forward pins one pod for the life of
+      # the connection: it would measure the pod being evicted instead of the
+      # app. Traefik load-balances across the Service's Ready endpoints, which is
+      # the path a user takes.
+      - name: 'Prove a node drain cannot take the app below three Ready pods'
+        run: |
+          echo '--- the second Application, and what it says ---'
+          kubectl -n "$ARGOCD_NAMESPACE" get application "$CI_APP_NAME" \
+            -o jsonpath='path: {.spec.source.path}{"\n"}values: {.spec.source.helm.valueFiles}{"\n"}destination: {.spec.destination.namespace}{"\n"}sync: {.status.sync.status} health: {.status.health.status}{"\n"}'
+          replicas=$(kubectl -n "$CI_NAMESPACE" get deployment "$CI_APP_NAME" -o jsonpath='{.spec.replicas}')
+          echo "replicas in the cluster, from values-ci.yaml: $replicas"
+          test "$replicas" = "3"
+          kubectl -n "$CI_NAMESPACE" get pdb "$CI_APP_NAME" -o jsonpath='pdb minAvailable: {.spec.minAvailable}{"\n"}'
+          echo '--- no Helm release in this namespace either ---'
+          helm list --namespace "$CI_NAMESPACE" --all
+          test "$(helm list --namespace "$CI_NAMESPACE" --all --short | wc -l)" = "0"
+          kubectl -n "$CI_NAMESPACE" get pods -o wide
+
+          # Which node to drain. Never mongo's: the app's readiness probe is a
+          # database query, so taking the database away would fail the readiness
+          # assertion for a reason that has nothing to do with the drain. Not
+          # Traefik's if there is a choice, because that would test the ingress
+          # controller instead of the app. The server node is the last resort.
+          mongo_node=$(kubectl -n "$CI_NAMESPACE" get pods -l app.kubernetes.io/component=mongo \
+            -o jsonpath='{.items[0].spec.nodeName}')
+          traefik_node=$(kubectl -n kube-system get pods -l app.kubernetes.io/name=traefik \
+            -o jsonpath='{.items[0].spec.nodeName}' 2>/dev/null || true)
+          echo "mongo is on: ${mongo_node:-unknown}"
+          echo "traefik is on: ${traefik_node:-unknown}"
+
+          target=""
+          best=999
+          for node in $(kubectl -n "$CI_NAMESPACE" get pods -l app.kubernetes.io/component=app \
+                        -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}' | sort -u); do
+            if [ "$node" = "$mongo_node" ]; then
+              echo "candidate $node: skipped, mongo lives there"
+              continue
+            fi
+            score=0
+            if [ "$node" = "$traefik_node" ]; then score=$((score + 10)); fi
+            case "$node" in *server*) score=$((score + 5)) ;; esac
+            echo "candidate $node: score $score"
+            if [ "$score" -lt "$best" ]; then
+              best=$score
+              target="$node"
+            fi
+          done
+          echo "node being drained: ${target:-none}"
+          test -n "$target"
+          kubectl -n "$CI_NAMESPACE" get pods -o wide --field-selector "spec.nodeName=$target"
+
+          # One sample a second: what /live answers through Traefik, and how many
+          # app pods are Ready, right now.
+          monitor=/tmp/drain-monitor.log
+          : > "$monitor"
+          (
+            while true; do
+              ts=$(date +%H:%M:%S)
+              code=$(curl -s -m 3 -o /dev/null -w '%{http_code}' \
+                -H 'Host: ci.solar.local' http://127.0.0.1:8080/live || echo ERR)
+              ready=$(kubectl -n "$CI_NAMESPACE" get pods -l app.kubernetes.io/component=app \
+                --no-headers 2>/dev/null | grep -c ' 1/1 ' || true)
+              echo "$ts code=$code ready=$ready" >> "$monitor"
+              sleep 1
+            done
+          ) &
+          monitor_pid=$!
+          trap 'kill $monitor_pid 2>/dev/null || true' EXIT
+
+          kubectl cordon "$target"
+          kubectl drain "$target" \
+            --ignore-daemonsets \
+            --delete-emptydir-data \
+            --force \
+            --timeout=240s
+
+          kubectl -n "$CI_NAMESPACE" rollout status "deployment/${CI_APP_NAME}" --timeout=180s
+          kubectl uncordon "$target"
+          sleep 5
+          kill "$monitor_pid" 2>/dev/null || true
+
+          echo '--- every sample, one per second, during the drain ---'
+          cat "$monitor"
+          samples=$(wc -l < "$monitor")
+          not_200=$(grep -vc 'code=200' "$monitor" || true)
+          min_ready=$(grep -o 'ready=[0-9]*' "$monitor" | cut -d= -f2 | sort -n | head -1)
+          on_drained=$(kubectl -n "$CI_NAMESPACE" get pods -l app.kubernetes.io/component=app \
+            --field-selector "spec.nodeName=$target" --no-headers 2>/dev/null | wc -l)
+          echo
+          echo "samples taken: $samples"
+          echo "samples that were not HTTP 200: $not_200"
+          echo "fewest Ready app pods at any sample: $min_ready"
+          echo "app pods left on the drained node: $on_drained"
+          echo '--- the app afterwards ---'
+          kubectl -n "$CI_NAMESPACE" get pods -o wide
+          kubectl -n "$ARGOCD_NAMESPACE" get application "$CI_APP_NAME" \
+            -o jsonpath='sync: {.status.sync.status} health: {.status.health.status}{"\n"}'
+
+          test "$samples" -ge 20
+          test "$not_200" = "0"
+          test "$min_ready" -ge 3
+          test "$on_drained" = "0"
+
       # Kept from the previous version of this workflow: the NetworkPolicies are
       # now deployed by ArgoCD, so this also proves they are enforced after the
       # switch. Same connection attempted twice, once where the policy must
@@ -533,6 +850,27 @@ jobs:
             echo '```'
             curl -s -w '\nHTTP %{http_code}\n' -H 'Host: dev.solar.local' http://127.0.0.1:8080/live || true
             echo '```'
+            echo
+            echo '## The database password: a SealedSecret, not a value'
+            echo
+            echo '```'
+            sed -n '1,14p' "/tmp/sealed-${NAMESPACE}.yaml" 2>/dev/null || echo 'no SealedSecret was produced'
+            echo
+            kubectl -n "$NAMESPACE" get secret "${APP_NAME}-mongo-auth" \
+              -o jsonpath='keys: {range $k,$v := .data}{$k} {end}{"\n"}owner: {.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name}{"\n"}' 2>/dev/null || true
+            echo '```'
+            echo
+            echo '## The drain: one sample a second, through Traefik'
+            echo
+            echo '```'
+            cat /tmp/drain-monitor.log 2>/dev/null || echo 'the drain step did not run'
+            echo '```'
+            echo
+            echo '## The second namespace after the drain'
+            echo
+            echo '```'
+            kubectl -n "$CI_NAMESPACE" get deployment,pods,service,ingress,pdb 2>/dev/null || true
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY" || true
 
       # When a step above fails, the job log should say why without a rerun.
@@ -546,6 +884,13 @@ jobs:
           kubectl -n "$ARGOCD_NAMESPACE" logs -l app.kubernetes.io/name=argocd-server --tail=50 || true
           kubectl get nodes || true
           kubectl get all -A || true
+          kubectl -n kube-system logs -l name=sealed-secrets-controller --tail=50 || true
+          kubectl -n kube-system get secret -l sealedsecrets.bitnami.com/sealed-secrets-key || true
+          kubectl get sealedsecrets --all-namespaces || true
+          cat /tmp/drain-monitor.log || true
+          kubectl -n "$CI_NAMESPACE" get all || true
+          kubectl -n "$CI_NAMESPACE" describe pods || true
+          kubectl -n "$CI_NAMESPACE" logs -l app.kubernetes.io/component=app --tail=100 || true
           kubectl -n "$NAMESPACE" describe pods || true
           kubectl -n "$NAMESPACE" logs -l app.kubernetes.io/component=app --tail=100 || true
           kubectl -n "$NAMESPACE" logs -l app.kubernetes.io/component=mongo --tail=50 || true
