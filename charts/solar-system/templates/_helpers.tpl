@@ -54,3 +54,13 @@ app.kubernetes.io/name: {{ include "solar-system.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/component: mongo
 {{- end -}}
+
+{{/*
+The name of the Secret that holds the MongoDB username and password.
+Empty in values means "<fullname>-mongo-auth", which is the name the workflow
+seals. The chart never creates this Secret: in a real setup it comes from a
+committed SealedSecret, and in CI it comes from one generated during the run.
+*/}}
+{{- define "solar-system.mongo.authSecretName" -}}
+{{- default (printf "%s-mongo-auth" (include "solar-system.fullname" .)) .Values.mongo.auth.existingSecret -}}
+{{- end -}}
