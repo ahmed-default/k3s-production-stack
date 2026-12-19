@@ -39,15 +39,34 @@ spec:
         - name: wait-for-mongo
           image: "{{ .Values.mongo.image.repository }}:{{ .Values.mongo.image.tag }}"
           imagePullPolicy: {{ .Values.mongo.image.pullPolicy }}
+          # The wait is authenticated on purpose. An unauthenticated ping answers
+          # before Mongo's entrypoint has created the root user, so a pod that
+          # waited only for the port would then connect, be refused, and stay
+          # not-ready forever: the app opens its connection once and does not
+          # retry. Waiting for a ping as this user means waiting for the user to
+          # exist.
+          env:
+            - name: MONGO_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "solar-system.mongo.authSecretName" . }}
+                  key: {{ .Values.mongo.auth.usernameKey }}
+            - name: MONGO_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "solar-system.mongo.authSecretName" . }}
+                  key: {{ .Values.mongo.auth.passwordKey }}
           command:
             - sh
             - -c
             - |
-              until mongo --quiet --host {{ include "solar-system.mongo.fullname" . }} --eval 'db.adminCommand("ping").ok' >/dev/null 2>&1; do
-                echo "waiting for {{ include "solar-system.mongo.fullname" . }}:27017"
+              until mongo --quiet --host {{ include "solar-system.mongo.fullname" . }} \
+                  -u "$MONGO_USERNAME" -p "$MONGO_PASSWORD" --authenticationDatabase admin \
+                  --eval 'db.adminCommand("ping").ok' >/dev/null 2>&1; do
+                echo "waiting for {{ include "solar-system.mongo.fullname" . }}:27017 to accept $MONGO_USERNAME"
                 sleep 2
               done
-              echo "mongo is answering"
+              echo "mongo is answering as $MONGO_USERNAME"
           resources:
             requests:
               cpu: 10m
@@ -72,8 +91,23 @@ spec:
               value: {{ .Values.app.nodeEnv | quote }}
             - name: PORT
               value: {{ .Values.app.containerPort | quote }}
+            # The URI carries no credential: it is not a secret and it does
+            # not need to be. authSource=admin is not optional, because that is
+            # the database the root user Mongo creates on first start lives in.
             - name: MONGO_URI
-              value: {{ printf "mongodb://%s.%s.svc.cluster.local:27017/%s" (include "solar-system.mongo.fullname" .) .Release.Namespace .Values.mongo.database | quote }}
+              value: {{ printf "mongodb://%s.%s.svc.cluster.local:27017/%s?authSource=admin" (include "solar-system.mongo.fullname" .) .Release.Namespace .Values.mongo.database | quote }}
+            # The credential itself comes from the Secret, so it is never in
+            # this file, in values, or in the rendered manifest.
+            - name: MONGO_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "solar-system.mongo.authSecretName" . }}
+                  key: {{ .Values.mongo.auth.usernameKey }}
+            - name: MONGO_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "solar-system.mongo.authSecretName" . }}
+                  key: {{ .Values.mongo.auth.passwordKey }}
           resources:
             {{- toYaml .Values.app.resources | nindent 12 }}
           securityContext:
