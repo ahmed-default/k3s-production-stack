@@ -325,7 +325,9 @@ jobs:
               if kubectl -n "$ns" get secret "$secret_name" >/dev/null 2>&1; then break; fi
               sleep 2
             done
-            keys=$(kubectl -n "$ns" get secret "$secret_name" -o jsonpath='{range $k,$v := .data}{$k} {end}')
+            # go-template, not jsonpath: kubectl's jsonpath cannot range over a
+            # map with two variables, and a Secret's data is a map.
+            keys=$(kubectl -n "$ns" get secret "$secret_name" -o go-template='{{range $k,$v := .data}}{{$k}} {{end}}')
             owner=$(kubectl -n "$ns" get secret "$secret_name" -o jsonpath='{.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name}')
             echo "${ns}/${secret_name}: keys [${keys}] owner ${owner}"
           done
@@ -593,7 +595,7 @@ jobs:
           echo '--- the Secret the controller produced from the SealedSecret ---'
           kubectl -n "$NAMESPACE" get secret "$secret" \
             -o jsonpath='type: {.type}{"\n"}owner: {.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name}{"\n"}'
-          keys=$(kubectl -n "$NAMESPACE" get secret "$secret" -o jsonpath='{range $k,$v := .data}{$k} {end}')
+          keys=$(kubectl -n "$NAMESPACE" get secret "$secret" -o go-template='{{range $k,$v := .data}}{{$k}} {{end}}')
           echo "keys: $keys"
 
           echo
@@ -859,7 +861,7 @@ jobs:
             sed -n '1,14p' "/tmp/sealed-${NAMESPACE}.yaml" 2>/dev/null || echo 'no SealedSecret was produced'
             echo
             kubectl -n "$NAMESPACE" get secret "${APP_NAME}-mongo-auth" \
-              -o jsonpath='keys: {range $k,$v := .data}{$k} {end}{"\n"}owner: {.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name}{"\n"}' 2>/dev/null || true
+              -o go-template='keys: {{range $k,$v := .data}}{{$k}} {{end}}{{"\n"}}owner: {{(index .metadata.ownerReferences 0).kind}}/{{(index .metadata.ownerReferences 0).name}}{{"\n"}}' 2>/dev/null || true
             echo '```'
             echo
             echo '## The drain: one sample a second, through Traefik'
