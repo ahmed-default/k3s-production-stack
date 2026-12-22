@@ -31,13 +31,6 @@ app:
   nodeEnv: production
   containerPort: 3000
 
-  # Opt in to being scraped. Turning this off renders no annotation, so a
-  # Prometheus that discovers pods by annotation leaves this app alone: the
-  # chart asks to be scraped, the scraper does not have to know the app exists.
-  metrics:
-    enabled: true
-    path: /metrics
-
   resources:
     requests:
       cpu: 100m
@@ -121,15 +114,6 @@ pdb:
 
 # Default deny, then allow only the flows the stack actually uses. k3s ships a
 # network policy controller (kube-router), so these are enforced, not decorative.
-# Where Prometheus runs, and what its server pod is labelled. The app's
-# default-deny ingress policy needs one exception for the scrape, and the label
-# set below is the one the prometheus-community chart puts on its server pod.
-monitoring:
-  namespace: monitoring
-  podLabels:
-    app.kubernetes.io/name: prometheus
-    app.kubernetes.io/component: server
-
 networkPolicy:
   enabled: true
   # The only source allowed to reach the app: the ingress controller, identified
