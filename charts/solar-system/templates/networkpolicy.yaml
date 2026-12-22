@@ -4,6 +4,7 @@
 # The model is default deny, then one object per flow that is actually needed:
 #
 #   Traefik (kube-system)  ->  app:3000      the only way in from outside
+#   Prometheus (monitoring) -> app:3000      the metrics scrape
 #   app                    ->  mongo:27017   the database connection
 #   any pod                ->  kube-dns:53   name resolution, mongo's included
 #
@@ -69,6 +70,38 @@ spec:
           podSelector:
             matchLabels:
               {{- toYaml .Values.networkPolicy.ingressController.podLabels | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.app.containerPort }}
+---
+# Prometheus scrapes /metrics over the pod network, which the ingress deny above
+# would otherwise drop. The failure mode without this rule is worth naming: the
+# scrape is refused with a connection reset, the target shows as down, and the
+# app looks broken while it is answering every request it gets.
+#
+# The source is both a namespace and a pod label, like the Traefik rule, so a
+# pod that merely runs in the monitoring namespace cannot read the metrics.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "solar-system.fullname" . }}-allow-metrics-from-monitoring
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "solar-system.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "solar-system.app.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.monitoring.namespace }}
+          podSelector:
+            matchLabels:
+              {{- toYaml .Values.monitoring.podLabels | nindent 14 }}
       ports:
         - protocol: TCP
           port: {{ .Values.app.containerPort }}
