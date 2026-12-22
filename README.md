@@ -1,8 +1,9 @@
 # k3s-production-stack
 
 A Node.js app, its MongoDB, and the Kubernetes objects that run them, packaged
-as a Helm chart and delivered to a real k3s cluster by ArgoCD. The cluster is
-created and destroyed inside a GitHub Actions run. This is the third rung of a
+as a Helm chart and delivered to a real k3s cluster by ArgoCD. Prometheus runs
+next to them and scrapes the app's own metrics. The cluster is created and
+destroyed inside a GitHub Actions run. This is the third rung of a
 DevOps ladder: the app image is built by the pipeline in
 [ahmed-default/NodeJS_App](https://github.com/ahmed-default/NodeJS_App) and
 pulled from `ghcr.io/ahmed-default/nodejs_app`.
@@ -16,7 +17,7 @@ now deployed by ArgoCD reading this repository, not by a CI step.
 
 ```
 charts/solar-system/
-  Chart.yaml                     chart metadata (version 0.3.0)
+  Chart.yaml                     chart metadata (version 0.4.0)
   values.yaml                    every knob, with development-safe defaults
   values-dev.yaml                1 replica, small requests, host dev.solar.local
   values-prod.yaml               3 replicas, real headroom, host solar.local
@@ -24,17 +25,18 @@ charts/solar-system/
   templates/
     _helpers.tpl                 names, common labels, per-component selector labels
     namespace.yaml               the namespace itself (optional, see below)
-    deployment.yaml              app Deployment: init container, env, probes
+    deployment.yaml              app Deployment: init container, env, probes,
+                                 and the annotation that asks to be scraped
     service.yaml                 ClusterIP Service, port 80 -> container port 3000
     ingress.yaml                 Traefik Ingress for the configured host
     mongo.yaml                   MongoDB 4.4 Deployment + ClusterIP Service
     pdb.yaml                     PodDisruptionBudget for the app
-    networkpolicy.yaml           default deny, plus the three flows that are allowed
+    networkpolicy.yaml           default deny, plus the four flows that are allowed
 ```
 
-Thirteen objects come out of a render: the Namespace, the app Deployment, the
+Fourteen objects come out of a render: the Namespace, the app Deployment, the
 app Service, the Ingress, the mongo Deployment, the mongo Service, the app's
-PodDisruptionBudget and six NetworkPolicies.
+PodDisruptionBudget and seven NetworkPolicies.
 
 What a template may not hardcode lives in `values.yaml`: image repository and
 tag, replica count, resource requests and limits, both probe paths and all of
@@ -246,13 +248,14 @@ holds at three instead of dipping to two.
 
 ## What may talk to what
 
-Six NetworkPolicies, all in the chart, all enforced by the network policy
+Seven NetworkPolicies, all in the chart, all enforced by the network policy
 controller k3s ships (kube-router) and k3d keeps. Default deny in both
 directions, then one object per flow that is actually needed:
 
 | flow | policy |
 | --- | --- |
 | Traefik in kube-system -> app:3000 | `allow-app-from-ingress` |
+| Prometheus in monitoring -> app:3000 | `allow-metrics-from-monitoring` |
 | app -> mongo:27017 | `allow-mongo-from-app` (ingress) and `allow-app-egress-mongo` (egress) |
 | any pod -> kube-dns:53 | `allow-dns-egress` |
 | everything else, both directions | `default-deny-ingress`, `default-deny-egress` |
@@ -271,6 +274,49 @@ them.
 The ingress controller is matched by namespace and pod labels
 (`app.kubernetes.io/name: traefik`), both in `values.yaml`. A different
 controller means changing that value, not a template.
+
+## Metrics: how Prometheus finds the app
+
+The app serves `/metrics` in the Prometheus text format, and the chart puts
+three annotations on the app pods:
+
+```yaml
+prometheus.io/scrape: "true"
+prometheus.io/port: "3000"
+prometheus.io/path: "/metrics"
+```
+
+That annotation is the whole integration. Prometheus's pod-discovery job keeps
+any pod that carries it and scrapes that pod's own IP, so each replica reports
+its own numbers: a counter is a per-process value, and scraping through the
+Service would land on a different pod every time and make the series jump
+around. Setting `app.metrics.enabled` to false renders no annotation, and the
+app disappears from the target list without anything else being touched.
+
+The exposition is written by hand in `app.js` rather than with `prom-client`.
+Five metrics are five `# HELP` lines, five `# TYPE` lines and one line per
+series; the dependency would buy a lockfile change and a supply chain and
+nothing else.
+
+| metric | type | what it answers |
+| --- | --- | --- |
+| `solar_system_http_requests_total{method,route,status}` | counter | how much traffic, and what it was answered with |
+| `solar_system_http_request_duration_seconds` | summary | how long the answers took |
+| `solar_system_mongo_ready` | gauge | 1 while mongoose holds a live connection |
+| `solar_system_uptime_seconds` | gauge | how long this process has been up |
+| `solar_system_process_resident_memory_bytes` | gauge | what the process is holding in memory |
+
+`route` is the route pattern Express matched, not the raw URL, and a request
+that matched no route is counted as `unmatched`. Labelling by path is the
+fastest way to make a Prometheus fall over: every unknown URL becomes its own
+series and never goes away.
+
+The scrape is a flow across namespaces, so it needs a policy:
+`allow-metrics-from-monitoring` lets the monitoring namespace's Prometheus pod
+reach the app on 3000 and nothing else in that namespace.
+
+What this is not yet: Grafana, alerting rules, an SLO, and retention. Those are
+the rest of this rung.
 
 ## What CI actually proves
 
@@ -291,6 +337,9 @@ Every push to `main` runs two jobs.
 5. Fails if any rendered credential is not a `secretKeyRef`, or if a literal
    password appears in any render. A password that comes back through values
    fails here, before a cluster exists.
+6. Fails if the dev render lost either half of the scrape contract: the
+   `prometheus.io/scrape` annotation on the app pods, or the NetworkPolicy that
+   lets the monitoring namespace reach them.
 
 **`Deploy with ArgoCD and prove the loop`** is the one that deploys:
 
@@ -322,36 +371,48 @@ Every push to `main` runs two jobs.
 8. Sends the same request through Traefik and the Ingress rule
    (`Host: dev.solar.local`, published on the runner's port 8080), so the
    ingress path is exercised, not just applied.
-9. Asserts the dev values reached the cluster (1 replica, ingress host
+9. Installs Prometheus (pinned to chart 31.3.1) into a `monitoring`
+   namespace, with the Alertmanager, the Pushgateway, kube-state-metrics, the
+   node-exporter and the persistent volume turned off. There is no scrape
+   config anywhere in this repository: Prometheus's pod-discovery job keeps the
+   pods that carry the annotation the chart sets.
+10. Asks Prometheus, through its own HTTP API, three questions and fails the
+    run if any answer is missing: every app pod in both namespaces is a target
+    and none of them is failing, `solar_system_http_requests_total` returns a
+    non-zero count after five requests were sent through Traefik, and
+    `solar_system_mongo_ready` is 1 on all four app pods, which is the app's own
+    gauge reading a real database connection. The targets, the query results and
+    the first twenty lines of the raw `/metrics` are written to the run page.
+11. Asserts the dev values reached the cluster (1 replica, ingress host
    `dev.solar.local`), prints `helm list --all-namespaces` and fails if any
    release exists, and prints the `app.kubernetes.io/instance` label of every
    object to show ArgoCD owns them.
-10. Proves self-heal: records the Deployment's UID, deletes the Deployment with
+12. Proves self-heal: records the Deployment's UID, deletes the Deployment with
     kubectl, shows it is gone, waits for ArgoCD to recreate it (new UID), waits
     for the rollout, prints the sync ArgoCD ran with
     `initiatedBy: {"automated":true}`, and curls `/live` again for 200.
-11. Proves drift correction: scales the Deployment to 4 replicas by hand, shows
+13. Proves drift correction: scales the Deployment to 4 replicas by hand, shows
     the cluster accepted the change, then waits for ArgoCD to put it back to the
     1 replica Git says, and prints the sync that did it.
-12. Proves the password came from the SealedSecret and exists nowhere else:
+14. Proves the password came from the SealedSecret and exists nowhere else:
     prints every credential in both Deployments as a `secretKeyRef`, prints the
     Secret's keys and its owner (the SealedSecret), prints what the app process
     received (username, and the length of the password, never the value), shows
     that Mongo refuses `listDatabases` with no credentials and accepts the one
     from the Secret, and fails if the generated password appears in any tracked
     file.
-13. Runs the drain test against the second Application: asserts the three
+15. Runs the drain test against the second Application: asserts the three
     replicas came from `values-ci.yaml`, picks a node that is neither mongo's
     nor, where there is a choice, Traefik's, cordons and drains it while
     sampling `/live` once a second through Traefik, then asserts at least 20
     samples, zero non-200 answers, never fewer than three Ready app pods, and no
     app pod left on the drained node. Then it uncordons the node.
-14. Keeps the network test from the previous version: the same mongo connection
+16. Keeps the network test from the previous version: the same mongo connection
     attempted from inside the app pod, where the policy must allow it, and from
     a pod in the `default` namespace, where it must be refused. The policies are
     now deployed by ArgoCD, so this also proves they are enforced after the
     switch.
-15. Writes the Application status, the empty Helm release list, the objects, the
+17. Writes the Application status, the empty Helm release list, the objects, the
     `/live` and `/ready` answers, the SealedSecret and the drain samples to the
     run page, dumps ArgoCD, sealed-secrets and cluster state if a step failed,
     and deletes the cluster.
@@ -405,8 +466,14 @@ would sync `main` and prove the wrong commit.
   the Secret the controller produces is an ordinary Secret in etcd, readable by
   anything with read access to Secrets in that namespace. It is there so the
   app's readiness probe can be honest, not as a production database.
-- No image signing or digest pinning, no resource autoscaling, no observability
-  stack.
+- No image signing or digest pinning, no resource autoscaling.
+- **The observability is one scrape, not a stack.** Prometheus runs with no
+  persistent volume, so its data dies with the run; there is no Grafana, no
+  Alertmanager, no recording rules, no SLO and no long-term retention. The
+  series are scraped per pod through an annotation, which is the simple
+  contract; a real setup with the Prometheus Operator would use a ServiceMonitor
+  and would own the scrape config in Git instead of inheriting it from a chart
+  default.
 - The image tag is `latest`, so a run deploys whatever the other repo pushed
   last. Pinning a digest is a later step.
 
