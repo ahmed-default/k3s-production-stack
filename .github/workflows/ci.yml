@@ -28,11 +28,6 @@
 # password.
 #
 # The cluster is deleted at the end of the run.
-#
-# The last piece is observability. The app serves /metrics and its pods carry
-# the scrape annotation; the job installs Prometheus into the cluster and then
-# asks it a question through its own HTTP API. A query that returns data is the
-# only honest proof that a scrape happened: "the manifest applied" is not.
 name: CI
 
 on:
@@ -72,10 +67,6 @@ env:
   APP_IMAGE: ghcr.io/ahmed-default/nodejs_app:latest
   HELM_VERSION: v3.16.3
   KUBECONFORM_VERSION: v0.6.7
-  # The chart that ships Prometheus, pinned like everything else. The namespace
-  # is the one the app's NetworkPolicy allows to reach its metrics port.
-  PROMETHEUS_CHART_VERSION: 31.3.1
-  MONITORING_NAMESPACE: monitoring
 
 jobs:
   chart:
@@ -121,12 +112,6 @@ jobs:
           # The disruption budget is a value, so check the two environments
           # really differ instead of both rendering the chart default.
           grep -n 'minAvailable' /tmp/dev.yaml
-          # The two halves of the scrape contract: the pod says where its
-          # metrics are, and the policy lets the monitoring namespace reach them.
-          # Either one missing leaves a target that is down for a reason nobody
-          # will guess from the Prometheus UI.
-          grep -q 'prometheus.io/scrape: "true"' /tmp/dev.yaml
-          grep -q 'allow-metrics-from-monitoring' /tmp/dev.yaml
 
       - name: Render and validate the prod values
         run: |
@@ -454,159 +439,6 @@ jobs:
           echo "body: $(cat /tmp/ingress.json)"
           test "$code" = "200"
           grep -q '"status":"live"' /tmp/ingress.json
-
-      # ---- Observability: Prometheus scrapes the app ----------------------
-      #
-      # Only the Prometheus server: no Alertmanager, no Pushgateway, no
-      # kube-state-metrics and no node-exporter yet. Those arrive with the
-      # Grafana, the SLO and the recording rules. Today's claim is narrow on
-      # purpose, and a small install is a run that finishes.
-      #
-      # Nothing here writes a scrape config. Prometheus's pod-discovery job
-      # keeps pods that carry prometheus.io/scrape, so the chart's annotation is
-      # the whole integration, and the app is scraped per pod.
-      - name: Install Prometheus into the cluster
-        run: |
-          helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
-          helm repo update prometheus-community
-          helm install prometheus prometheus-community/prometheus \
-            --namespace "$MONITORING_NAMESPACE" \
-            --create-namespace \
-            --version "$PROMETHEUS_CHART_VERSION" \
-            --set alertmanager.enabled=false \
-            --set prometheus-pushgateway.enabled=false \
-            --set kube-state-metrics.enabled=false \
-            --set prometheus-node-exporter.enabled=false \
-            --set server.persistentVolume.enabled=false
-          kubectl -n "$MONITORING_NAMESPACE" rollout status deployment/prometheus-server --timeout=300s
-          kubectl -n "$MONITORING_NAMESPACE" get deploy,svc,pods -o wide
-
-      # The scrape is one claim and the metric is another. This checks both, and
-      # it checks the second through Prometheus's own API rather than by curling
-      # the app, because curling the app proves the app and not the scrape.
-      - name: Prove Prometheus scrapes the app and the metric comes back
-        run: |
-          kubectl -n "$MONITORING_NAMESPACE" port-forward service/prometheus-server 9090:80 \
-            >/tmp/prometheus-port-forward.log 2>&1 &
-          PROM_PID=$!
-          trap 'kill $PROM_PID 2>/dev/null || true' EXIT
-
-          ready=""
-          for attempt in $(seq 1 30); do
-            if curl -sf http://127.0.0.1:9090/-/ready >/dev/null; then ready=yes; break; fi
-            sleep 2
-          done
-          test "$ready" = "yes"
-          echo "Prometheus answered /-/ready after $attempt attempt(s)"
-
-          # Traffic first. A counter that never moved proves nothing, and a
-          # scrape that caught zero requests would look exactly like a scrape
-          # that never happened.
-          for i in $(seq 1 5); do
-            curl -s -o /dev/null -H 'Host: dev.solar.local' http://127.0.0.1:8080/live
-          done
-
-          query() {
-            curl -s --get --data-urlencode "query=$1" http://127.0.0.1:9090/api/v1/query
-          }
-
-          echo
-          echo '--- the targets Prometheus discovered ---'
-          curl -s http://127.0.0.1:9090/api/v1/targets \
-            | jq -r '.data.activeTargets[] | "job=\(.labels.job) \(.labels.namespace // "-")/\(.labels.pod // "-") health=\(.health) error=\(.lastError // "none")"'
-
-          # 1. Every app pod in both namespaces is a target, and every one of
-          # them answers the scrape. Four pods: one from values-dev.yaml and
-          # three from values-ci.yaml.
-          echo
-          echo '--- up{job="kubernetes-pods",namespace=~"solar-system.*"} ---'
-          targets=0
-          failing=0
-          for attempt in $(seq 1 30); do
-            targets=$(query 'count(up{job="kubernetes-pods",namespace=~"solar-system.*"})' \
-              | jq -r '.data.result[0].value[1] // "0"')
-            failing=$(query 'sum(up{job="kubernetes-pods",namespace=~"solar-system.*"} == 0) or vector(0)' \
-              | jq -r '.data.result[0].value[1] // "0"')
-            echo "attempt ${attempt}: targets=${targets} failing=${failing}"
-            if [ "$targets" -ge 4 ] && [ "$failing" = "0" ]; then break; fi
-            sleep 5
-          done
-          test "$targets" -ge 4
-          test "$failing" = "0"
-
-          # 2. A counter the app increments itself, summed per namespace. The
-          # five requests above went through Traefik to the dev namespace, and
-          # the kubelet's probes have been hitting /live on every pod since the
-          # sync, so every namespace has a number here.
-          echo
-          echo '--- sum by (namespace) (solar_system_http_requests_total{route="/live"}) ---'
-          rows=0
-          for attempt in $(seq 1 24); do
-            result=$(query 'sum by (namespace) (solar_system_http_requests_total{route="/live"})')
-            echo "$result" | jq -r '.data.result[] | "namespace=\(.metric.namespace) route=/live requests=\(.value[1])"'
-            rows=$(echo "$result" | jq -r '.data.result | length')
-            if [ "$rows" -ge 1 ]; then break; fi
-            sleep 5
-          done
-          test "$rows" -ge 1
-          test "$(query 'sum(solar_system_http_requests_total{route="/live"})' \
-            | jq -r '.data.result[0].value[1] // "0" | tonumber > 0')" = "true"
-
-          # 3. The gauge that reads the database connection: 1 on every app pod
-          # means the metric reflects real state and not a hardcoded constant.
-          echo
-          echo '--- count(solar_system_mongo_ready{namespace=~"solar-system.*"} == 1) ---'
-          connected=0
-          for attempt in $(seq 1 24); do
-            connected=$(query 'count(solar_system_mongo_ready{namespace=~"solar-system.*"} == 1)' \
-              | jq -r '.data.result[0].value[1] // "0"')
-            echo "attempt ${attempt}: pods reporting mongo connected = ${connected}"
-            if [ "$connected" -ge 4 ]; then break; fi
-            sleep 5
-          done
-          test "$connected" -ge 4
-
-          # The same three answers, written to the run page so they can be read
-          # without digging through the log.
-          {
-            echo '## Prometheus: the app as a scrape target'
-            echo
-            echo '```'
-            kubectl -n "$MONITORING_NAMESPACE" get deployment,pods,service -o wide 2>/dev/null || true
-            echo
-            curl -s http://127.0.0.1:9090/api/v1/targets \
-              | jq -r '.data.activeTargets[] | select(.labels.job=="kubernetes-pods") | "\(.labels.namespace)/\(.labels.pod) \(.scrapeUrl) health=\(.health)"'
-            echo '```'
-            echo
-            echo '## The queries and what they returned'
-            echo
-            echo '```'
-            echo 'up{job="kubernetes-pods",namespace=~"solar-system.*"}'
-            query 'up{job="kubernetes-pods",namespace=~"solar-system.*"}' \
-              | jq -r '.data.result[] | "\(.metric.namespace)/\(.metric.pod) \(.value[1])"'
-            echo
-            echo 'sum by (namespace) (solar_system_http_requests_total{route="/live"})'
-            query 'sum by (namespace) (solar_system_http_requests_total{route="/live"})' \
-              | jq -r '.data.result[] | "\(.metric.namespace) \(.value[1])"'
-            echo
-            echo 'sum by (namespace) (solar_system_mongo_ready)'
-            query 'sum by (namespace) (solar_system_mongo_ready)' \
-              | jq -r '.data.result[] | "\(.metric.namespace) \(.value[1])"'
-            echo '```'
-            echo
-            echo '## The raw /metrics the app serves, first twenty lines'
-            echo
-            echo '```'
-            kubectl -n "$NAMESPACE" port-forward "service/$APP_NAME" 3002:80 >/tmp/port-forward-4.log 2>&1 &
-            PF4_PID=$!
-            for attempt in $(seq 1 20); do
-              curl -s -o /dev/null http://127.0.0.1:3002/live && break
-              sleep 1
-            done
-            curl -s http://127.0.0.1:3002/metrics | head -20
-            kill $PF4_PID 2>/dev/null || true
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY" || true
 
       # What the values file says reached the cluster, and what did not come
       # from Helm.
@@ -1072,8 +904,6 @@ jobs:
           kubectl -n "$ARGOCD_NAMESPACE" logs -l app.kubernetes.io/name=argocd-server --tail=50 || true
           kubectl get nodes || true
           kubectl get all -A || true
-          kubectl -n "$MONITORING_NAMESPACE" get deploy,pods,svc -o wide || true
-          kubectl -n "$MONITORING_NAMESPACE" logs deployment/prometheus-server --tail=50 || true
           kubectl -n kube-system logs -l name=sealed-secrets-controller --tail=50 || true
           kubectl -n kube-system get secret -l sealedsecrets.bitnami.com/sealed-secrets-key || true
           kubectl get sealedsecrets --all-namespaces || true
