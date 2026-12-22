@@ -859,6 +859,15 @@ jobs:
               echo "candidate $node: skipped, mongo lives there"
               continue
             fi
+            # The dev namespace runs one replica with minAvailable 1, so its PDB blocks
+            # the eviction outright: a drain there waits on a budget that is doing
+            # exactly what it was asked to do, and the run fails four minutes later on
+            # a timeout that says nothing about the app. Skip that node.
+            if kubectl -n "$NAMESPACE" get pods -l app.kubernetes.io/component=app \
+                 -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}' | grep -qx "$node"; then
+              echo "candidate $node: skipped, the dev app's only pod lives there"
+              continue
+            fi
             score=0
             if [ "$node" = "$traefik_node" ]; then score=$((score + 10)); fi
             case "$node" in *server*) score=$((score + 5)) ;; esac
