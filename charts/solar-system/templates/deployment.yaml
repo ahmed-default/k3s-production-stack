@@ -26,6 +26,18 @@ spec:
     metadata:
       labels:
         {{- include "solar-system.app.selectorLabels" . | nindent 8 }}
+      {{- if .Values.app.metrics.enabled }}
+      # The scrape contract, and the only thing this chart has to say about
+      # Prometheus: the pod announces where its metrics are, and the scraper's
+      # pod-discovery job does the rest. Scraping the pod rather than the
+      # Service is deliberate, because a counter is a per-process number:
+      # scraping through the Service would land on a different pod every time
+      # and the series would jump around.
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ .Values.app.containerPort | quote }}
+        prometheus.io/path: {{ .Values.app.metrics.path | quote }}
+      {{- end }}
     spec:
       automountServiceAccountToken: false
       # Termination is a two-step: the pod is taken out of the Service's
